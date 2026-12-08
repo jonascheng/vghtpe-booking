@@ -3,7 +3,46 @@
 本目錄為 VGHTPE Booking 專案的 AI Agent 開發團隊工作空間（基於 Herdr 與 Antigravity CLI 運作）。
 
 ## 怎麼上工
-待 Phase 5
+
+### 1. 啟動常駐角色（上崗）
+團隊跑在專屬 Herdr session `vghtpe-booking`，支援兩種跑法：
+
+- **方法 A（進入 Herdr UI 內跑）**：
+  ```bash
+  cd /Users/jonas/Git/personal/vghtpe-booking/team
+  herdr --session vghtpe-booking
+  ```
+  切到 `vghtpe-booking` 工作區（`w1`），在終端窗格執行：
+  ```bash
+  /Users/jonas/Git/personal/vghtpe-booking/team/bin/up.sh
+  ```
+- **方法 B（從 session 外直接驅動）**：
+  ```bash
+  HERDR_SOCKET_PATH=/Users/jonas/.config/herdr/sessions/vghtpe-booking/herdr.sock \
+  HERDR_WORKSPACE_ID=w1 \
+  /Users/jonas/Git/personal/vghtpe-booking/team/bin/up.sh
+  ```
+
+### 2. 資料夾信任框處理
+新角色第一次上崗若停在資料夾信任框（角色資料夾與其上層都沒被信任過時才會出現），請到該頁選 trust：
+- **Claude Code / Codex 信任框**：游標預設停在「No, exit」，請**先按 ↓ 移到「Yes, I trust this folder」再按 Enter**（直接按 Enter 會讓該角色退出）。
+- **Antigravity CLI (`agy`) 信任框**：游標預設停在「Yes, I trust this folder」，確認游標位置後按 Enter 即可。
+
+### 3. 日常交辦、下崗與重啟
+- **交辦任務**：切到 `team-lead` 頁直接打字向它提問或交辦需求。
+- **離開 UI 但保持背景運作**：在 Herdr UI 按 `Ctrl+B` 再按 `q` 離開 UI 時，所有常駐 agent 仍在背景運作。
+- **下崗（關閉常駐角色）**：
+  ```bash
+  HERDR_SOCKET_PATH=/Users/jonas/.config/herdr/sessions/vghtpe-booking/herdr.sock \
+  HERDR_WORKSPACE_ID=w1 \
+  /Users/jonas/Git/personal/vghtpe-booking/team/bin/down.sh
+  ```
+- **重啟角色（改權限檔或手冊後）**：
+  ```bash
+  HERDR_SOCKET_PATH=/Users/jonas/.config/herdr/sessions/vghtpe-booking/herdr.sock \
+  HERDR_WORKSPACE_ID=w1 \
+  /Users/jonas/Git/personal/vghtpe-booking/team/bin/restart.sh <資料夾名>
+  ```
 
 ## 在哪點頭
 

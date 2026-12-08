@@ -31,3 +31,7 @@ Phase 2 done 2026-12-08
 Phase 3 done 2026-12-08
 - 決定：閘門設為 1 計畫、2 不可逆動作與 PR 發布、3 改正式文件（PR 由 coder 在驗收與閘門通過後以 pr skill 發布，不設獨立 publisher 角色）
 Phase 4 done 2026-12-08
+- Phase 5 驅動方式：外部驅動（HERDR_SOCKET_PATH=/Users/jonas/.config/herdr/sessions/vghtpe-booking/herdr.sock HERDR_WORKSPACE_ID=w1）
+- 信任框：使用者於 2026-12-08 親自處理 team-lead、coder、reviewer、qa 資料夾信任框；隨後以 restart.sh 重啟切入 Auto 模式
+- 報到驗收：4 位常駐角色（team-lead、coder、reviewer、qa）之 worklog/報到.md 均已生成、非空、三句話與手冊一致
+Phase 5 done 2026-12-08
