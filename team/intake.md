@@ -26,3 +26,6 @@ Phase 1 done 2026-12-08
 - PREFIX：""（空字串，專屬 session vghtpe-booking 尚未啟動）
 - 模型對應：team-lead=gemini-4-neon-high (--effort high --mode auto)，coder/reviewer/qa=gemini-4-hydrogen-high (--effort high --mode auto)，scout=gemini-3.8-flash-high
 Phase 2 done 2026-12-08
+- herdr 版本：herdr 0.9.5；antigravity-cli integration: current (v4)
+- 團隊 socket：/Users/jonas/.config/herdr/sessions/vghtpe-booking/herdr.sock
+Phase 3 done 2026-12-08
