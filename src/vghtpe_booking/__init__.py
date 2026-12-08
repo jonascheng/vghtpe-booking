@@ -1,0 +1,1 @@
+"""VGHTPE auto-booking package."""

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+
+# Sensitive / Runtime artifacts (never commit patient data or logs)
+*.log
+*.env
+.env.*
+team/data/

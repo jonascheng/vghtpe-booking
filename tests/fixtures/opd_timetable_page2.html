@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <title>臺北榮民總醫院網路掛號 - 門診時間表第2頁</title>
+</head>
+<body>
+  <form name="oregForm" action="regResultRuturn.do" method="post">
+    <input type="hidden" name="type" value="return" />
+    <h3>下午門診</h3>
+    <table class="tt-schedule-table">
+      <tbody>
+        <tr>
+          <td>2027/01/03 (日)</td>
+          <td>
+            <label>
+              <input type="radio" name="regKey" value="2027010304602" />
+              王小明 (可掛)
+            </label>
+            <input type="hidden" name="regDocName" value="王小明" />
+            <input type="hidden" name="regDate" value="2027/01/03&lt;br/&gt;下午" />
+            <input type="hidden" name="regRoomNo" value="208&lt;br/&gt;診間" />
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="patient-fields">
+      身分證字號：<input type="text" name="pid" />
+      出生月：<input type="text" name="pbirth_mm" />
+      出生日：<input type="text" name="pbirth_dd" />
+      <img src="captcha.jpg?time=1765200001&amp;type=reg" alt="驗證碼" />
+      驗證碼：<input type="text" name="inputCode" />
+      <input type="submit" name="btn" value="掛號" />
+    </div>
+  </form>
+</body>
+</html>

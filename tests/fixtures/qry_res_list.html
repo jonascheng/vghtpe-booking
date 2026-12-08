@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <title>臺北榮民總醫院網路掛號 - 預約紀錄清單</title>
+</head>
+<body>
+  <h2>您的網路掛號預約紀錄</h2>
+  <table class="reservation-table">
+    <thead>
+      <tr>
+        <th>看診日期</th>
+        <th>午別</th>
+        <th>科別</th>
+        <th>醫師</th>
+        <th>診間</th>
+        <th>看診號</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr data-reg-key="2026122004601">
+        <td>2026-12-20</td>
+        <td>上午</td>
+        <td>心臟內科</td>
+        <td>王小明</td>
+        <td>105診間</td>
+        <td>23</td>
+        <td>
+          <form action="qryRes.do" method="post" onsubmit="return confirm('確定取消掛號？');">
+            <input type="hidden" name="action" value="cancel" />
+            <input type="hidden" name="regKey" value="2026122004601" />
+            <button type="submit" data-cancel-token="2026122004601">取消掛號</button>
+          </form>
+        </td>
+      </tr>
+      <tr data-reg-key="2026122504002">
+        <td>2026-12-25</td>
+        <td>下午</td>
+        <td>骨科部</td>
+        <td>陳醫師</td>
+        <td>201診間</td>
+        <td>12</td>
+        <td>
+          <form action="qryRes.do" method="post" onsubmit="return confirm('確定取消掛號？');">
+            <input type="hidden" name="action" value="cancel" />
+            <input type="hidden" name="regKey" value="2026122504002" />
+            <button type="submit" data-cancel-token="2026122504002">取消掛號</button>
+          </form>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</body>
+</html>
