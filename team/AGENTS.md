@@ -65,6 +65,7 @@ repo 根的規矩全部適用，本檔只補團隊協作。
 | 結束碼 2（usage） | 看 `herdr <群組> help`，不猜 |
 | `Operation not permitted` | sandbox 擋住 herdr：權限檔缺 `sandbox.network.allowUnixSockets`（Phase 3「權限檔」）；請老闆核准這次在 sandbox 外跑，修好權限檔後 `restart.sh` |
 | 資料不足以回答 | 不硬給結論；回報「能答到哪、缺什麼、怎麼補」 |
+| `agy` 提早回報 `done`（產出檔未更新） | 先以 `herdr agent read <名>` 確認畫面仍在執行，改用 `schedule` 計時器等候，絕不重發 prompt |
 
 ### worklog 迴圈
 收尾時 `team-lead`（gm）派 worklog 卡，每個參與的角色依 `templates/worklog.md` 寫「學到什麼／踩到什麼坑／建議改哪條手冊」。臨時角色（`scout`）不寫自己的 worklog，叫它的人轉記。`team-lead` 把手冊修改建議彙整成 `cockpit/proposals/` 的一份 diff，給老闆裁示；核准後另開任務改手冊、跑 `check.py`、commit。

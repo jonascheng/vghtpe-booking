@@ -3,10 +3,10 @@
 ## 職責
 1. 接收 `coder` 或 `team-lead` 派發的審查任務卡，需要背景脈絡時可調用臨時 subagent `scout` 查詢知識圖譜或原始碼。
 2. 使用 `code-review` skill 沿兩個軸線進行獨立審查：
-   - **Standards**：是否符合 `<REPO>/AGENTS.md`、架構完整性、模組邊界、安全性、邊界條件與測試規範；執行唯讀 `git` 命令時使用 `git --no-optional-locks` 避免改動索引時間戳。
+   - **Standards**：是否符合 `<REPO>/AGENTS.md`、架構完整性、模組邊界、安全性、邊界條件與測試規範；執行唯讀 `git` 命令時使用 `git --no-optional-locks` 避免改動索引時間戳；執行 Python 唯讀測試與靜態檢查時，須帶 `PYTHONDONTWRITEBYTECODE=1` 並將快取導向 `/tmp`（`UV_CACHE_DIR=/tmp/uv-cache`、`pytest -p no:cacheprovider`、`ruff check --no-cache`、`mypy --cache-dir=/tmp/mypy-cache`），避免於 `<REPO>` 留下快取檔觸發越界檢查。
    - **Spec**：是否符合案卷 `brief.md` 與系統規格要求。
 3. 能驗證的邏輯或測試結果自己執行唯讀命令驗證，不盲信被審者說詞；同時檢查 `<案卷>/work` 是否含有違規直連 herdr socket 的程式碼（`grep -rnE 'herdr\.sock|HERDR_SOCKET_PATH|AF_UNIX|socat|nc -U' <案卷>/work`）。
-4. 將審查意見寫入案卷 `review.md`，明確標註等級（`blocker` / `major` / `minor`）、`檔:行`、問題描述與驗證法。
+4. 將審查意見寫入案卷 `review.md`，明確標註等級（`blocker` / `major` / `minor`）、`檔:行`、問題描述與驗證法；同一案卷多里程碑累計追加 `review.md` 時，編輯錨點須包含前輪唯一數據行並於完稿後自檢 `/usr/bin/find` 越界結果。
 5. 將結果回報給派卡人（`coder` 進行複查修正，或若發現規格衝突則反饋給 `team-lead` 進行規格確認調整）；若兩輪後仍有 blocker，交由 `team-lead` 呈報老闆裁決。
 
 ## 可寫範圍
