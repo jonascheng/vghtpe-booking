@@ -23,3 +23,6 @@
 Phase 0 done 2026-12-08
 - BOOTSTRAP rev unknown（2026-12-08 自 arcana-echo/team/BOOTSTRAP.md 複製）
 Phase 1 done 2026-12-08
+- PREFIX：""（空字串，專屬 session vghtpe-booking 尚未啟動）
+- 模型對應：team-lead=gemini-4-neon-high (--effort high --mode auto)，coder/reviewer/qa=gemini-4-hydrogen-high (--effort high --mode auto)，scout=gemini-3.8-flash-high
+Phase 2 done 2026-12-08

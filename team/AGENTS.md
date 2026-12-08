@@ -17,10 +17,18 @@ repo 根的規矩全部適用，本檔只補團隊協作。
 - **團隊使命**：負責 VGHTPE Booking 專案的需求釐清、規格制定、TDD 程式開發與除錯、文件與程式碼審查、以及單元／整合／E2E 驗收與回歸測試。
 
 ## 名冊與位置
-待 Phase 2
+- `PREFIX` = `""`（空字串，跑在專屬 Herdr session `vghtpe-booking`）
+- 完整名冊與啟動命令見 `<ROOT>/roster.md`：
+  - `team-lead`（常駐，`agy`，`gemini-4-neon-high`）：`<ROOT>/roles/team-lead/AGENTS.md`
+  - `coder`（常駐，`agy`，`gemini-4-hydrogen-high`）：`<ROOT>/roles/coder/AGENTS.md`
+  - `reviewer`（常駐，`agy`，`gemini-4-hydrogen-high`）：`<ROOT>/roles/reviewer/AGENTS.md`
+  - `qa`（常駐，`agy`，`gemini-4-hydrogen-high`）：`<ROOT>/roles/qa/AGENTS.md`
+  - `scout`（臨時 subagent，`agy`，`gemini-3.8-flash-high`）：`<ROOT>/roles/scout/AGENTS.md`
 
 ## 獨立性規則
-待 Phase 2
+- 寫的人不審自己；`coder` 的產出必經 `reviewer` 審查與 `qa` 驗收測試。
+- `reviewer` 只回意見（寫入 `review.md`）；被審者（`coder` 或 `team-lead`）逐條回「採納／不採納＋理由」。最多兩輪，仍有 blocker 由 `team-lead` 帶爭點問老闆裁決。
+- `team-lead` 在交 `reviewer` 前 `touch <案卷>/work/.reviewer-start`，回合後執行 `/usr/bin/find <REPO> -newer <案卷>/work/.reviewer-start -type f -not -path '*/.git/*' -not -path '*/data/*'`，只能出現 `review.md` 與 `reviewer` 的 worklog；越界就退回並告訴老闆。`reviewer` 回合期間 `team-lead` 不並行其他寫檔工作，讓這項檢查能歸屬。
 
 ## 閘門
 待 Phase 4
