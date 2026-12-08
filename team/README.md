@@ -6,10 +6,39 @@
 待 Phase 5
 
 ## 在哪點頭
-待 Phase 4
+
+團隊設有三個閘門，只有老闆（Jonas）能放行：
+
+1. **閘門 1（計畫核准）**：
+   - **在哪看**：`<ROOT>/cockpit/questions/YYYYMMDD-<短名>/brief.md`（`team-lead` 會在對話貼出摘要與路徑）。
+   - **回什麼原話**：回「可以」（`team-lead` 會把原話與時間寫進 `brief.md` 才開始派卡）。
+2. **閘門 2（不可逆動作與 PR 發布）**：
+   - **在哪看**：`coder` 通過 `reviewer` 與 `qa` 後，由 `team-lead` 轉達請示單與 `<ROOT>/cockpit/questions/YYYYMMDD-<短名>/report.md`。
+   - **回什麼原話**：回「核准發布 PR」（或「核准執行 `<命令>`」），`coder` 才執行 `git push`／`gh pr create`。
+3. **閘門 3（修改正式文件）**：
+   - **在哪看**：`team-lead` 轉達的正式文件修改請示單或 `<ROOT>/cockpit/proposals/` 提案（正式文件含 `<ROOT>/AGENTS.md`、`<REPO>/README.md`、`<REPO>/AGENTS.md`、`<REPO>/CLAUDE.md`）。
+   - **回什麼原話**：回「核准修改 `<檔名>`」。
 
 ## 驗收標準
-待 Phase 4
+
+### 案卷結構（程式類團隊）
+每題一個資料夾 `<ROOT>/cockpit/questions/YYYYMMDD-<短名>/`：
+
+| 檔 | 誰寫 | 合格條件 |
+| --- | --- | --- |
+| `brief.md` | `team-lead` | 子問題、假設、**每條假設的推翻條件**、資料源與預估成本、閘門 1 核准原話 |
+| `evidence.md` | `coder` / `qa` | 每條結論有 provenance（`git diff --stat`、關鍵改動 `檔:行`、測試輸出 log）；末尾附重跑命令 |
+| `work/` | `coder` / `qa` / `scout` | 存放測試輸出（如 `work/test.log`、`work/qa-report.md`）與 `work/scout-*.md` 考證紀錄 |
+| `review.md` | `reviewer` 寫意見欄、`coder` 寫處理欄 | 每條意見有等級（`blocker`／`major`／`minor`）、`檔:行`、問題、驗證法；處理欄全填；沒意見也寫「無 blocker」並列審過的檔 |
+| `report.md` | `coder`（含 `qa` 驗收結果） | PR 描述與連結、變更摘要、關聯證據、單元／整合／E2E 與回歸測試結果及重跑命令 |
+
+### `team-lead` (gm) 驗收四項（全過才彙總給老闆）
+1. `evidence.md` 每條結論皆有 provenance。
+2. `review.md` 沒有未處理的 blocker，處理欄與最後一輪狀態一致（沒有「待修正」與「已採納」並存）。
+3. `report.md`（PR 描述）存在，且 `qa` 驗收與最終回歸測試（單元、整合、E2E）重跑測試通過。
+4. `reviewer` 越界檢查通過（執行 `/usr/bin/find <REPO> -newer <案卷>/work/.reviewer-start -type f -not -path '*/.git/*' -not -path '*/data/*'` 僅出現 `review.md` 與 `reviewer` 的 worklog）。
+
+彙總給老闆時：每條結論標信心（高／中／低），對到 `evidence.md` 的行，附 `report.md` 路徑與 PR 連結。答不出時，合格產出是「能答到哪、缺什麼、怎麼補」。
 
 ## 安全欄杆
 

@@ -29,3 +29,5 @@ Phase 2 done 2026-12-08
 - herdr 版本：herdr 0.9.5；antigravity-cli integration: current (v4)
 - 團隊 socket：/Users/jonas/.config/herdr/sessions/vghtpe-booking/herdr.sock
 Phase 3 done 2026-12-08
+- 決定：閘門設為 1 計畫、2 不可逆動作與 PR 發布、3 改正式文件（PR 由 coder 在驗收與閘門通過後以 pr skill 發布，不設獨立 publisher 角色）
+Phase 4 done 2026-12-08
