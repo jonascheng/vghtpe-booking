@@ -55,6 +55,7 @@ class VghtpeConfig:
     headless: bool = False
     navigation_timeout_ms: float = 30_000.0
     hitl_timeout_seconds: float = 300.0
+    captcha_assist_timeout_seconds: float = 10.0
     allow_live_hospital: bool = True
     selectors: VghtpeSelectors = field(default_factory=VghtpeSelectors)
 
@@ -79,6 +80,11 @@ class VghtpeConfig:
             raise ValueError("navigation_timeout_ms must be a finite positive number.")
         if not math.isfinite(self.hitl_timeout_seconds) or self.hitl_timeout_seconds <= 0:
             raise ValueError("hitl_timeout_seconds must be positive.")
+        if (
+            not math.isfinite(self.captcha_assist_timeout_seconds)
+            or self.captcha_assist_timeout_seconds <= 0
+        ):
+            raise ValueError("captcha_assist_timeout_seconds must be a finite positive number.")
 
     @property
     def normalized_base_url(self) -> str:

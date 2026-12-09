@@ -348,6 +348,6 @@ def test_qa_m3_final_compliance_check_across_all_source_files() -> None:
         re.IGNORECASE,
     )
     py_files = sorted(SRC_ROOT.glob("*.py"))
-    assert len(py_files) == 12
+    assert len(py_files) == 13
     for py_file in py_files:
         assert not forbidden.search(py_file.read_text(encoding="utf-8")), py_file

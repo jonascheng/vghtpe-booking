@@ -11,6 +11,14 @@ from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Protocol, runtime_checkable
 
+from vghtpe_booking.captcha_assist import (
+    REASON_FIELD_NOT_EMPTY,
+    REASON_NO_IMAGE,
+    REASON_STOPPED,
+    CaptchaAssistError,
+    CaptchaRecognizer,
+    normalize_captcha_text,
+)
 from vghtpe_booking.models import (
     BookingRequest,
     BookingResult,
@@ -36,6 +44,7 @@ from vghtpe_booking.vghtpe_config import VghtpeConfig
 
 HitlCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
+AssistFailedCallback = Callable[[str], None]
 BrowserLauncher = Callable[[VghtpeConfig], tuple[Callable[[], None], Any]]
 
 _MAX_RATE_LIMIT_RETRIES = 2
@@ -47,6 +56,10 @@ _SLOT_STATUS_TO_FAILURE: dict[ClinicSlotStatus, FailureReason] = {
     ClinicSlotStatus.ON_LEAVE: FailureReason.CLOSED_OR_LEAVE,
     ClinicSlotStatus.PAST_CUTOFF: FailureReason.PAST_CUTOFF,
 }
+
+
+_ASSIST_FILLED = object()
+_ASSIST_DISCARDED = object()
 
 
 class _RateLimitedError(RuntimeError):
@@ -133,6 +146,14 @@ def _default_captcha_prompt(stage: str, url: str) -> None:
     print(f"[人機協作] 請於開啟的瀏覽器手動輸入圖形驗證碼並送出（{stage}）：{url}")
 
 
+def _default_captcha_assisted_prompt(stage: str, url: str) -> None:
+    print(f"[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（{stage}）：{url}")
+
+
+def _default_captcha_assist_failed(reason: str) -> None:
+    print(f"[驗證碼代填] 無法自動辨識（{reason}），請手動輸入。")
+
+
 def _default_browser_launcher(config: VghtpeConfig) -> tuple[Callable[[], None], Any]:
     """Launch a normal visible (or configured) Playwright browser without stealth hacks."""
     from playwright.sync_api import sync_playwright
@@ -175,6 +196,9 @@ class PlaywrightHitlBookingClient:
         on_cloudflare_challenge: HitlCallback | None = None,
         on_captcha_required: HitlCallback | None = None,
         on_status: StatusCallback | None = None,
+        captcha_recognizer: CaptchaRecognizer | None = None,
+        on_captcha_assisted: HitlCallback | None = None,
+        on_captcha_assist_failed: AssistFailedCallback | None = None,
         stop_event: threading.Event | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
@@ -187,6 +211,9 @@ class PlaywrightHitlBookingClient:
         self._on_cf = on_cloudflare_challenge or _default_cloudflare_prompt
         self._on_captcha = on_captcha_required or _default_captcha_prompt
         self._on_status = on_status
+        self._recognizer = captcha_recognizer
+        self._on_assisted = on_captcha_assisted or _default_captcha_assisted_prompt
+        self._on_assist_failed = on_captcha_assist_failed or _default_captcha_assist_failed
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._sleep_fn = sleep_fn if sleep_fn is not None else self._default_sleep
         self._monotonic = monotonic_fn
@@ -221,7 +248,7 @@ class PlaywrightHitlBookingClient:
         if self._stop_event.is_set():
             raise InterruptedError("操作已由使用者中斷。")
         if self._page is not None and self._page.is_closed():
-            self.close()
+            self._close_browser()
         if self._page is None:
             self._cleanup, self._page = self._launcher(self._config)
         return self._page
@@ -330,12 +357,75 @@ class PlaywrightHitlBookingClient:
             return
 
         self._logger.info("Image CAPTCHA detected at stage=%s; waiting for manual submit", stage)
-        self._on_captcha(stage, page.url)
+        self._announce_captcha(stage, page)
         self._poll_until(
             lambda: done_predicate(page.url, self._read_page_content(page)),
             "等待使用者輸入圖形驗證碼並送出逾時。",
         )
         page.wait_for_load_state("domcontentloaded")
+
+    def _announce_captcha(self, stage: str, page: Any) -> None:
+        """Try one fill-only captcha assist, then tell the user what to do next."""
+        if self._recognizer is None:
+            self._on_captcha(stage, page.url)
+            return
+        outcome = self._assist_captcha(page)
+        if outcome is _ASSIST_FILLED:
+            self._on_assisted(stage, page.url)
+        elif outcome is _ASSIST_DISCARDED:
+            return
+        else:
+            self._on_assist_failed(str(outcome))
+            self._on_captcha(stage, page.url)
+
+    def _assist_captcha(self, page: Any) -> object:
+        """Return _ASSIST_FILLED, _ASSIST_DISCARDED, or a fixed failure reason string.
+
+        Fill-only: this never clicks, presses Enter, or submits.
+        """
+        recognizer = self._recognizer
+        assert recognizer is not None
+        sel = self._config.selectors
+        budget = self._config.captcha_assist_timeout_seconds
+        deadline = self._monotonic() + budget
+        self._check_aborted()
+        try:
+            png = page.locator(sel.captcha_img).first.screenshot(
+                type="png", timeout=min(budget, 5.0) * 1000.0
+            )
+        except Exception as exc:
+            if _is_target_closed_error(exc):
+                raise
+            return REASON_NO_IMAGE
+        if not isinstance(png, bytes) or not png:
+            return REASON_NO_IMAGE
+        try:
+            raw = recognizer.recognize(
+                png, max(deadline - self._monotonic(), 0.0), self._stop_event
+            )
+            code = normalize_captcha_text(raw)
+        except InterruptedError:
+            recognizer.close()
+            raise
+        except CaptchaAssistError as exc:
+            return exc.reason
+        except Exception:
+            return REASON_STOPPED
+        self._check_aborted()
+        try:
+            if 'name="inputCode"' not in self._read_page_content(page):
+                return _ASSIST_DISCARDED
+            field = page.locator(sel.input_code).first
+            if field.input_value() != "":
+                return REASON_FIELD_NOT_EMPTY
+            field.fill(code)
+            field.focus()
+            field.select_text()
+        except Exception as exc:
+            if _is_target_closed_error(exc):
+                raise
+            return _ASSIST_DISCARDED
+        return _ASSIST_FILLED
 
     def _find_cancel_locator(
         self,
@@ -365,6 +455,8 @@ class PlaywrightHitlBookingClient:
 
     def prewarm(self) -> None:
         """Open home.do and pause for manual Cloudflare completion if challenged."""
+        if self._recognizer is not None:
+            self._recognizer.start()
         try:
             page = self._ensure_page()
             if self._on_status is not None:
@@ -562,6 +654,13 @@ class PlaywrightHitlBookingClient:
             )
 
     def close(self) -> None:
+        try:
+            self._close_browser()
+        finally:
+            if self._recognizer is not None:
+                self._recognizer.close()
+
+    def _close_browser(self) -> None:
         if self._cleanup is not None:
             try:
                 self._cleanup()
