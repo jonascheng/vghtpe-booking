@@ -5,9 +5,9 @@ from __future__ import annotations
 import contextlib
 import glob
 import inspect
+import json
 import logging
 import os
-import sys
 import tempfile
 import threading
 import time
@@ -18,25 +18,25 @@ from typing import Any
 
 import pytest
 
+from tests.fake_gemini_server import FAKE_KEY, FakeGeminiServer, ok_body
 from tests.fake_vghtpe_server import FakeVghtpeServer
 from tests.test_browser import _make_request
 from vghtpe_booking import browser as browser_module
 from vghtpe_booking.browser import PlaywrightHitlBookingClient
 from vghtpe_booking.captcha_assist import (
+    NOTICE_NO_KEY,
     REASON_BAD_FORMAT,
     REASON_FIELD_NOT_EMPTY,
     REASON_NO_IMAGE,
-    REASON_NOT_FOUND,
-    REASON_NOT_LOGGED_IN,
-    REASON_STOPPED,
+    REASON_NO_KEY,
+    REASON_SERVICE_ERROR,
     REASON_TIMEOUT,
-    AcpCaptchaRecognizer,
     CaptchaAssistError,
+    GeminiCaptchaRecognizer,
 )
 from vghtpe_booking.models import BookingRequest, FailureReason
 from vghtpe_booking.vghtpe_config import VghtpeConfig
 
-FAKE_AGENT = str(Path(__file__).parent / "fake_acp_agent.py")
 _SUBMIT = {"book": 'input[name="btn"]', "cancel_query": 'input[type="submit"]'}
 _HIDE_CAPTCHA = (
     "document.addEventListener('DOMContentLoaded',()=>{"
@@ -268,30 +268,69 @@ def test_assist_accepts_whitespace_and_length_3_and_8(
 
 
 # ---------------------------------------------------------------- AC6 fall back
+# Real GeminiCaptchaRecognizer against the local fake service, end to end through the browser.
 
-
-_FALLBACKS: list[tuple[str, str | BaseException, str, str | None]] = [
-    ("a-not-found", CaptchaAssistError(REASON_NOT_FOUND), REASON_NOT_FOUND, None),
-    ("b-not-logged-in", CaptchaAssistError(REASON_NOT_LOGGED_IN), REASON_NOT_LOGGED_IN, None),
-    ("c-timeout", CaptchaAssistError(REASON_TIMEOUT), REASON_TIMEOUT, None),
-    ("d-stopped", CaptchaAssistError(REASON_STOPPED), REASON_STOPPED, None),
-    ("e-empty", "", REASON_BAD_FORMAT, None),
-    ("f-space-inside", "12 34", REASON_BAD_FORMAT, None),
-    ("f-explanation", "The text is 1234", REASON_BAD_FORMAT, None),
-    ("g-len2", "12", REASON_BAD_FORMAT, None),
-    ("h-len9", "123456789", REASON_BAD_FORMAT, None),
-    ("unexpected-exception", RuntimeError("boom 1234"), REASON_STOPPED, None),
+_BIG = b'{"candidates":[],"pad":"' + b"x" * (256 * 1024) + b'"}'
+_ERR400 = json.dumps(
+    {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "API key not valid"}}
+).encode()
+_REFUSAL = (
+    "I cannot solve or read CAPTCHA images or assist with bypassing anti-bot challenges. "
+    "Please complete the CAPTCHA directly yourself."
+)
+_AC6: list[tuple[str, dict[str, Any], str]] = [
+    ("c-slow", dict(delay=30.0), REASON_TIMEOUT),
+    ("d-400", dict(status=400, body=_ERR400), REASON_SERVICE_ERROR),
+    ("e-429", dict(status=429, body=b'{"error":{"code":429}}'), REASON_SERVICE_ERROR),
+    ("f-500", dict(status=500, body=b'{"error":{"code":500}}'), REASON_SERVICE_ERROR),
+    ("g-not-json", dict(body=b"<html>x</html>", content_type="text/html"), REASON_SERVICE_ERROR),
+    ("h-array", dict(body=b'["1234"]'), REASON_SERVICE_ERROR),
+    ("i-blocked", dict(body=json.dumps({"promptFeedback": {"blockReason": "SAFETY"}}).encode()),
+     REASON_BAD_FORMAT),
+    ("j-no-content", dict(body=json.dumps({"candidates": [{"finishReason": "STOP"}]}).encode()),
+     REASON_BAD_FORMAT),
+    ("j-parts-empty",
+     dict(body=json.dumps({"candidates": [{"content": {"parts": []}}]}).encode()),
+     REASON_BAD_FORMAT),
+    ("k-refusal", dict(body=ok_body(_REFUSAL)), REASON_BAD_FORMAT),
+    ("l-inner-space", dict(body=ok_body("12 34")), REASON_BAD_FORMAT),
+    ("l-symbol", dict(body=ok_body("12-34")), REASON_BAD_FORMAT),
+    ("l-explanation", dict(body=ok_body("The text is 1234")), REASON_BAD_FORMAT),
+    ("m-len2", dict(body=ok_body("12")), REASON_BAD_FORMAT),
+    ("n-len9", dict(body=ok_body("123456789")), REASON_BAD_FORMAT),
+    ("p-redirect", dict(status=302, body=b"", headers={"Location": "http://127.0.0.1:1/x"}),
+     REASON_SERVICE_ERROR),
+    ("r-oversize", dict(body=_BIG), REASON_SERVICE_ERROR),
 ]
 
 
-@pytest.mark.parametrize(
-    ("reply", "reason"),
-    [(c[1], c[2]) for c in _FALLBACKS],
-    ids=[c[0] for c in _FALLBACKS],
-)
-def test_ac6_failures_leave_field_empty_print_reason_then_manual_and_booking_succeeds(
-    server: FakeVghtpeServer, reply: str | BaseException, reason: str
-) -> None:
+def _real(
+    gem: FakeGeminiServer, *, env: dict[str, str] | None = None, **kw: Any
+) -> GeminiCaptchaRecognizer:
+    return GeminiCaptchaRecognizer(
+        base_url=gem.base_url,
+        env={"GEMINI_API_KEY": FAKE_KEY} if env is None else env,
+        **kw,
+    )
+
+
+@pytest.fixture
+def gem() -> Iterator[FakeGeminiServer]:
+    with FakeGeminiServer() as g:
+        yield g
+
+
+def _fallback_run(
+    server: FakeVghtpeServer, rec: Any, timeout: float = 10.0
+) -> tuple[Harness, Any, list[str]]:
+    cfg = VghtpeConfig(
+        base_url=server.base_url,
+        browser_channel=None,
+        headless=True,
+        allow_live_hospital=False,
+        hitl_timeout_seconds=30.0,
+        captcha_assist_timeout_seconds=timeout,
+    )
     h = Harness(server)
     field_at_manual: list[str] = []
 
@@ -300,13 +339,76 @@ def test_ac6_failures_leave_field_empty_print_reason_then_manual_and_booking_suc
         h.type_code_and_submit(stage, server.state.expected_captcha)
 
     h.on_manual_extra = manual
-    client = h.make_client(FakeRecognizer(reply))
+    client = h.make_client(rec, config=cfg)
     with _req() as req, client:
         result = client.book(req)
+    return h, result, field_at_manual
+
+
+@pytest.mark.parametrize(("label", "behavior", "reason"), _AC6, ids=[c[0] for c in _AC6])
+def test_ac6_service_failures_leave_field_empty_print_reason_then_manual_and_booking_succeeds(
+    server: FakeVghtpeServer,
+    gem: FakeGeminiServer,
+    label: str,
+    behavior: dict[str, Any],
+    reason: str,
+) -> None:
+    gem.set(**behavior)
+    budget = 1.0 if label == "c-slow" else 10.0
+    h, result, field_at_manual = _fallback_run(server, _real(gem), budget)
     assert h.failed == [reason]
     assert h.events == ["failed", "manual"]
     assert field_at_manual == [""]
     assert h.assisted == []
+    assert result.success is True
+    assert gem.count() == 1  # AC15: one request, no retry
+
+
+@pytest.mark.parametrize("env", [{}, {"GEMINI_API_KEY": "  \t "}], ids=["a-unset", "b-blank"])
+def test_ac6ab_missing_key_falls_back_without_any_request(
+    server: FakeVghtpeServer, gem: FakeGeminiServer, env: dict[str, str]
+) -> None:
+    h, result, field_at_manual = _fallback_run(server, _real(gem, env=env))
+    assert h.failed == [REASON_NO_KEY]
+    assert field_at_manual == [""]
+    assert result.success is True
+    assert gem.count() == 0
+
+
+def test_ac6o_connection_refused_falls_back(server: FakeVghtpeServer) -> None:
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    rec = GeminiCaptchaRecognizer(
+        base_url=f"http://127.0.0.1:{port}", env={"GEMINI_API_KEY": FAKE_KEY}
+    )
+    h, result, _ = _fallback_run(server, rec)
+    assert h.failed == [REASON_SERVICE_ERROR]
+    assert result.success is True
+
+
+_FAKE_RECOGNIZER_FAILURES: list[tuple[str, str | BaseException, str]] = [
+    ("empty", "", REASON_BAD_FORMAT),
+    ("explanation", "The text is 1234", REASON_BAD_FORMAT),
+    ("coded-error", CaptchaAssistError(REASON_TIMEOUT), REASON_TIMEOUT),
+    ("unexpected-exception", RuntimeError("boom 1234"), REASON_SERVICE_ERROR),
+]
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [(c[1], c[2]) for c in _FAKE_RECOGNIZER_FAILURES],
+    ids=[c[0] for c in _FAKE_RECOGNIZER_FAILURES],
+)
+def test_browser_maps_recognizer_failures_with_a_test_double(
+    server: FakeVghtpeServer, reply: str | BaseException, reason: str
+) -> None:
+    h, result, field_at_manual = _fallback_run(server, FakeRecognizer(reply))
+    assert h.failed == [reason]
+    assert field_at_manual == [""]
     assert result.success is True
     assert "boom" not in repr(result)
 
@@ -370,35 +472,29 @@ def test_ac8_user_submits_during_recognition_result_is_discarded(
     assert h.assisted == [] and h.failed == [] and h.manual == []
 
 
-def test_ac9_stop_event_during_recognition_aborts_fast_and_reaps_child(
-    server: FakeVghtpeServer, tmp_path: Path
+def test_ac9_stop_event_during_recognition_aborts_fast(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
 ) -> None:
+    gem.set(delay=20.0)
     h = Harness(server)
     stop = threading.Event()
-    rec = AcpCaptchaRecognizer((sys.executable, FAKE_AGENT, "--prompt-delay", "8"))
+    rec = _real(gem)
     client = h.make_client(rec, stop_event=stop)
     marks: dict[str, float] = {}
+    orig = rec.recognize
 
-    def arm() -> None:
+    def recognize(png: bytes, timeout: float, ev: threading.Event | None = None) -> str:
         def fire() -> None:
             marks["set"] = time.monotonic()
             stop.set()
 
         threading.Timer(0.8, fire).start()
-
-    h.on_assisted_extra = None
-    orig = rec.recognize
-
-    def recognize(png: bytes, timeout: float, ev: threading.Event | None = None) -> str:
-        arm()
         return orig(png, timeout, ev)
 
     rec.recognize = recognize  # type: ignore[method-assign]
     with _req() as req, client:
         result = client.book(req)
         marks["returned"] = time.monotonic()
-        # child must already be gone when book() returns, before any close()
-        assert rec._proc is not None and rec._proc.poll() is not None
     assert result.success is False
     assert result.failure_reason == FailureReason.USER_ABORTED
     assert marks["returned"] - marks["set"] < 1.0
@@ -428,33 +524,33 @@ def test_ac10_cancel_stage_assist_fills_and_waits_for_human(server: FakeVghtpeSe
 
 
 def test_ac11_cancel_retry_reassists_but_book_invalid_does_not_rerecognize(
-    server: FakeVghtpeServer,
+    server: FakeVghtpeServer, gem: FakeGeminiServer
 ) -> None:
     server.state.booked_keys.add("2026122004601")
+    gem.set(body=ok_body("0000"))
     h = Harness(server)
     h.on_assisted_extra = lambda stage: h.submit(stage)
-    rec = FakeRecognizer("0000", "1234")
-    client = h.make_client(rec)
+    client = h.make_client(_real(gem))
     with _req() as req, client:
         first = client.cancel(req)
         assert first.success is False
         assert first.failure_reason == FailureReason.CAPTCHA_INVALID
+        assert gem.count() == 1
+        gem.set(body=ok_body("1234"))
         second = client.cancel(req)  # the user chose "retry": new image, new assist
         assert second.success is True
-    assert rec.calls == 2
+    assert gem.count() == 2
 
     server.state.booked_keys.clear()
-    rec2 = FakeRecognizer("0000")
+    gem2_before = gem.count()
+    gem.set(body=ok_body("0000"))
     h2 = Harness(server)
     h2.on_assisted_extra = lambda stage: h2.submit(stage)
-    client2 = h2.make_client(rec2)
+    client2 = h2.make_client(_real(gem))
     with _req() as req, client2:
         res = client2.book(req)
     assert res.success is False and res.failure_reason == FailureReason.CAPTCHA_INVALID
-    assert rec2.calls == 1
-
-
-# ---------------------------------------------------------------- AC12 / AC16 / AC17
+    assert gem.count() - gem2_before == 1
 
 
 def test_ac12_without_recognizer_behaviour_is_the_manual_flow(
@@ -469,8 +565,58 @@ def test_ac12_without_recognizer_behaviour_is_the_manual_flow(
     assert capsys.readouterr().out == ""
 
 
-def test_ac16_result_and_image_never_reach_logs_output_or_disk(
+# ---------------------------------------------------------------- AC13 / AC14 / AC16 e2e
+
+
+class _Spy:
+    """Delegates to a real recognizer and keeps the PNG the browser actually screenshotted."""
+
+    def __init__(self, inner: GeminiCaptchaRecognizer) -> None:
+        self.inner = inner
+        self.pngs: list[bytes] = []
+
+    def start(self) -> None:
+        self.inner.start()
+
+    def recognize(
+        self, png: bytes, timeout_seconds: float, stop_event: threading.Event | None = None
+    ) -> str:
+        self.pngs.append(png)
+        return self.inner.recognize(png, timeout_seconds, stop_event)
+
+    def close(self) -> None:
+        self.inner.close()
+
+
+def test_ac13_ac14_service_gets_the_element_screenshot_and_nothing_private(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
+) -> None:
+    import base64
+
+    spy = _Spy(_real(gem))
+    h = Harness(server)
+    h.on_assisted_extra = lambda stage: h.submit(stage)
+    client = h.make_client(spy)
+    with _req() as req, client:
+        client.prewarm()
+        result = client.book(req)
+    assert result.success is True
+    assert gem.count() == 1
+    sent = gem.requests[0]
+    body = json.loads(sent.body)
+    inline = body["contents"][0]["parts"][0]["inline_data"]
+    assert base64.b64decode(inline["data"]) == spy.pngs[0]
+    assert spy.pngs[0].startswith(b"\x89PNG")
+    blob = (sent.path + json.dumps(sent.headers)).encode() + sent.body
+    for private in ("A123456789", "Pass1234", "FAKEJSESSION", server.base_url, "王小明"):
+        assert private.encode() not in blob, private
+    assert "cookie" not in sent.headers
+    assert FAKE_KEY not in sent.path and FAKE_KEY.encode() not in sent.body
+
+
+def test_ac16_nothing_secret_reaches_logs_output_repr_or_disk(
     server: FakeVghtpeServer,
+    gem: FakeGeminiServer,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
@@ -482,6 +628,7 @@ def test_ac16_result_and_image_never_reach_logs_output_or_disk(
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     monkeypatch.chdir(tmp_path)
     caplog.set_level(logging.DEBUG)
+    rec = _real(gem)
     h = Harness(server)
 
     def extra(stage: str) -> None:
@@ -489,85 +636,123 @@ def test_ac16_result_and_image_never_reach_logs_output_or_disk(
         h.type_code_and_submit(stage, server.state.expected_captcha)
 
     h.on_assisted_extra = extra
-    client = h.make_client(FakeRecognizer(secret))
+    gem.set(body=ok_body(secret))
+    client = h.make_client(rec)
     with _req() as req, client:
         result = client.book(req)
-    assert secret not in caplog.text
-    assert secret not in capsys.readouterr().out
-    assert secret not in repr(result)
+    # second run: the service answers with a unique error body that must never be echoed
+    unique = "UNIQUE-ERROR-BODY-5511"
+    gem.set(status=400, body=json.dumps({"error": {"message": f"{unique} {FAKE_KEY}"}}).encode())
+    h2 = Harness(server)
+    h2.on_manual_extra = lambda stage: h2.type_code_and_submit(stage, server.state.expected_captcha)
+    client2 = h2.make_client(rec)
+    with _req() as req, client2:
+        result2 = client2.book(req)
+    out = capsys.readouterr().out
+    everything = caplog.text + out + repr(result) + repr(result2) + repr(rec) + str(rec)
+    for forbidden in (secret, FAKE_KEY, unique):
+        assert forbidden not in everything
+    assert h2.failed == [REASON_SERVICE_ERROR]
     images = [p for p in tmp_path.rglob("*") if p.suffix.lower() in {".png", ".jpg", ".jpeg"}]
     assert images == []
 
 
-def test_ac17_keyboard_interrupt_path_and_close_leave_no_child_or_tempdir(
+# ---------------------------------------------------------------- AC17 / AC18 / lifecycle
+
+
+def test_ac17_no_key_prewarm_announces_once_and_never_connects(
     server: FakeVghtpeServer,
+    gem: FakeGeminiServer,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    notices: list[str] = []
+    rec = _real(gem, env={}, notice=notices.append)
+    h, result, _ = _fallback_run_with_prewarm(server, rec)
+    assert notices == [NOTICE_NO_KEY]
+    assert h.failed == [REASON_NO_KEY]
+    assert result.success is True
+    assert gem.count() == 0
+
+
+def test_ac17_cli_wiring_prints_the_notice_through_output_fn() -> None:
+    from vghtpe_booking import cli
+
+    src = inspect.getsource(cli)
+    assert "notice=output_fn" in src and "GeminiCaptchaRecognizer(" in src
+
+
+def _fallback_run_with_prewarm(
+    server: FakeVghtpeServer, rec: Any
+) -> tuple[Harness, Any, list[str]]:
     h = Harness(server)
-    rec = AcpCaptchaRecognizer((sys.executable, FAKE_AGENT))
+    field_at_manual: list[str] = []
 
-    def interrupt(_stage: str, _url: str) -> None:
-        raise KeyboardInterrupt
+    def manual(stage: str) -> None:
+        field_at_manual.append(_field(h.page, "inputCode"))
+        h.type_code_and_submit(stage, server.state.expected_captcha)
 
-    client = h.make_client(rec, on_captcha_assisted=interrupt)
-    with _req() as req:
-        result = client.book(req)
-    assert result.failure_reason == FailureReason.USER_ABORTED
-    proc, workdir = rec._proc, rec._workdir
-    assert proc is not None and workdir is not None and Path(workdir).exists()
-    client.close()
-    client.close()
-    assert proc.poll() is not None
-    assert not Path(workdir).exists()
-
-
-def test_acp_fake_agent_end_to_end_one_prompt_per_captcha(
-    server: FakeVghtpeServer, tmp_path: Path
-) -> None:
-    import json
-
-    log = tmp_path / "agent.jsonl"
-    h = Harness(server)
-    h.on_assisted_extra = lambda stage: h.submit(stage)
-    rec = AcpCaptchaRecognizer((sys.executable, FAKE_AGENT, "--log", str(log), "--reply", "1234"))
+    h.on_manual_extra = manual
     client = h.make_client(rec)
     with _req() as req, client:
         client.prewarm()
         result = client.book(req)
-    assert result.success is True
-    prompts = [
-        e for e in map(json.loads, log.read_text().splitlines())
-        if e["kind"] == "in" and e["msg"].get("method") == "session/prompt"
-    ]
-    assert len(prompts) == 1
+    return h, result, field_at_manual
 
 
-def test_recognizer_used_after_client_close_falls_back_to_manual(
-    server: FakeVghtpeServer,
+def test_ac18_prewarm_with_key_sends_no_request_and_adds_under_a_second(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
 ) -> None:
     h = Harness(server)
-    rec = AcpCaptchaRecognizer((sys.executable, FAKE_AGENT))
-    client = h.make_client(rec)
-    client.close()
-    with _req() as req, client:
-        result = client.book(req)
-    assert h.failed == [REASON_STOPPED]
-    assert h.manual == ["book"]
-    assert result.success is True
-
-
-def test_prewarm_starts_recognizer_without_waiting(server: FakeVghtpeServer) -> None:
-    h = Harness(server)
-    slow = AcpCaptchaRecognizer((sys.executable, FAKE_AGENT, "--init-delay", "5"))
-    fast = FakeRecognizer("1234")
     durations: list[float] = []
-    for rec in (fast, slow):
+    for rec in (None, _real(gem)):
         client = h.make_client(rec)
         with client:
             t0 = time.monotonic()
             client.prewarm()
             durations.append(time.monotonic() - t0)
-    assert durations[1] - durations[0] < 1.0  # AC18
-    assert fast.started == 1
+    assert gem.count() == 0
+    assert durations[1] - durations[0] < 1.0
+
+
+def test_prewarm_starts_a_test_double_recognizer(server: FakeVghtpeServer) -> None:
+    h = Harness(server)
+    fake = FakeRecognizer("1234")
+    client = h.make_client(fake)
+    with client:
+        client.prewarm()
+    assert fake.started == 1
+
+
+def test_recognizer_used_after_client_close_does_not_raise(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
+) -> None:
+    h = Harness(server)
+    h.on_assisted_extra = lambda stage: h.submit(stage)
+    client = h.make_client(_real(gem))
+    client.close()
+    client.close()
+    with _req() as req, client:
+        result = client.book(req)
+    assert result.success is True
+    assert h.failed == [] and len(h.assisted) == 1  # close() is a no-op for this recognizer
+
+
+def test_no_captcha_on_the_page_takes_the_plain_submit_branch_with_zero_requests(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
+) -> None:
+    drop = (
+        "document.addEventListener('DOMContentLoaded',()=>{"
+        "document.querySelectorAll('img[src*=\"captcha.jpg\"], input[name=\"inputCode\"]')"
+        ".forEach(e=>e.remove());});"
+    )
+    h = Harness(server, init_script=drop)
+    notices: list[str] = []
+    client = h.make_client(_real(gem, notice=notices.append))
+    with _req() as req, client:
+        client.book(req)
+    assert gem.count() == 0
+    assert h.assisted == [] and h.failed == [] and h.manual == []
+    assert any(m == "POST" for m, _p in server.state.request_log)
 
 
 # ---------------------------------------------------------------- AC20 + config

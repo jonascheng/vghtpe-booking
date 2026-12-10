@@ -3,11 +3,43 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlparse
 
 MIN_SAFE_REQUEST_INTERVAL_SECONDS = 1.2
 DEFAULT_VGHTPE_BASE_URL = "https://www6.vghtpe.gov.tw/reg"
+DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_GEMINI_MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def validate_gemini_api_base_url(url: str) -> str:
+    """HTTPS only; plain http is allowed solely for 127.0.0.1/localhost (local test fakes)."""
+    problem = ValueError(
+        "gemini_api_base_url 必須是 https:// URL（僅 127.0.0.1／localhost 可用 http://）。"
+    )
+    if not isinstance(url, str) or not url or re.search(r"\s", url):
+        raise problem
+    parsed = urlparse(url)
+    try:
+        host = (parsed.hostname or "").lower()
+        _ = parsed.port
+    except ValueError:
+        raise problem from None
+    if not host or "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise problem
+    scheme = parsed.scheme.lower()
+    if scheme == "https" or (scheme == "http" and host in _LOCAL_HOSTS):
+        return url
+    raise problem
+
+
+def validate_gemini_model(model: str) -> str:
+    if not isinstance(model, str) or not _GEMINI_MODEL_PATTERN.fullmatch(model):
+        raise ValueError("gemini_model 只允許英數字與 . _ -，且不可為空。")
+    return model
 
 
 @dataclass(frozen=True)
@@ -56,6 +88,8 @@ class VghtpeConfig:
     navigation_timeout_ms: float = 30_000.0
     hitl_timeout_seconds: float = 300.0
     captcha_assist_timeout_seconds: float = 10.0
+    gemini_api_base_url: str = DEFAULT_GEMINI_API_BASE_URL
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     allow_live_hospital: bool = True
     selectors: VghtpeSelectors = field(default_factory=VghtpeSelectors)
 
@@ -85,6 +119,8 @@ class VghtpeConfig:
             or self.captcha_assist_timeout_seconds <= 0
         ):
             raise ValueError("captcha_assist_timeout_seconds must be a finite positive number.")
+        validate_gemini_api_base_url(self.gemini_api_base_url)
+        validate_gemini_model(self.gemini_model)
 
     @property
     def normalized_base_url(self) -> str:

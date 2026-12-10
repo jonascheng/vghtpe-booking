@@ -341,7 +341,10 @@ def test_qa_m3_failure_notification_and_ctrl_c_during_cancel_cleanup(
 
 
 def test_qa_m3_final_compliance_check_across_all_source_files() -> None:
-    """Confirm zero CAPTCHA/Cloudflare solver or stealth code exists anywhere in src/."""
+    """Confirm no local OCR package, listed solver service, or stealth code exists in src/.
+
+    ADR 0001 allows the Gemini recognizer (fill-only, human submits); it is not on this list.
+    """
     forbidden = re.compile(
         r"(tesseract|ddddocr|easyocr|paddleocr|2captcha|anticaptcha|capsolver|"
         r"undetected_chromedriver|playwright_stealth|webdriver\s*=)",

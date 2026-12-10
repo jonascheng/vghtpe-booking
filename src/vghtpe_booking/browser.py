@@ -14,7 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 from vghtpe_booking.captcha_assist import (
     REASON_FIELD_NOT_EMPTY,
     REASON_NO_IMAGE,
-    REASON_STOPPED,
+    REASON_SERVICE_ERROR,
     CaptchaAssistError,
     CaptchaRecognizer,
     normalize_captcha_text,
@@ -410,7 +410,7 @@ class PlaywrightHitlBookingClient:
         except CaptchaAssistError as exc:
             return exc.reason
         except Exception:
-            return REASON_STOPPED
+            return REASON_SERVICE_ERROR
         self._check_aborted()
         try:
             if 'name="inputCode"' not in self._read_page_content(page):

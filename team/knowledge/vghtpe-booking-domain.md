@@ -25,5 +25,5 @@ status: draft
 - **雙重驗證關卡**：
   1. **Cloudflare Managed Challenge**（2026-12-08 實測 `home.do` 啟用 `cType: 'managed'`, `cZone: 'www6.vghtpe.gov.tw'`）。
   2. **圖形驗證碼**（`captcha.jpg` + `inputCode`，綁定同一個 `JSESSIONID`，出現於 `opdTimetable.do` 與 `qryRes.do`）。
-- **團隊合規準則**：禁止自動送出含圖形驗證碼的表單、禁止繞過或自動化 Cloudflare 驗證、禁止 stealth 偽裝；允許驗證碼代填＋人工送出（辨識後只填欄位，由使用者在可見瀏覽器核對並親自送出，失敗退回手動）。Cloudflare 驗證一律由使用者在可見瀏覽器（預設系統 Chrome `channel="chrome"`）手動完成。自動化其餘部分僅負責排程、預熱喚醒、頁面解析與非驗證碼表單代填。決策與理由見 `docs/adr/0001-captcha-assist-human-submit.md`。
+- **團隊合規準則**：禁止自動送出含圖形驗證碼的表單、禁止繞過或自動化 Cloudflare 驗證、禁止 stealth 偽裝；允許驗證碼代填＋人工送出（辨識後只填欄位，由使用者在可見瀏覽器核對並親自送出，失敗退回手動；辨識服務是外部第三方，驗證碼圖會離開本機，見 `docs/adr/0001-captcha-assist-human-submit.md`）。Cloudflare 驗證一律由使用者在可見瀏覽器（預設系統 Chrome `channel="chrome"`）手動完成。自動化其餘部分僅負責排程、預熱喚醒、頁面解析與非驗證碼表單代填。決策與理由見 `docs/adr/0001-captcha-assist-human-submit.md`。
 - **表單與選擇器容錯**：由於實機表單可能依站方更新或個人「網路掛號密碼」設定調整，URL 與 DOM Selector 集中於 `src/vghtpe_booking/vghtpe_config.py`。

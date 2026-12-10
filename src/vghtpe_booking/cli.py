@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from datetime import date, datetime
 
 from vghtpe_booking.browser import BookingClient, PlaywrightHitlBookingClient
-from vghtpe_booking.captcha_assist import AcpCaptchaRecognizer
+from vghtpe_booking.captcha_assist import GeminiCaptchaRecognizer
 from vghtpe_booking.console import (
     InputFn,
     OutputFn,
@@ -334,7 +334,11 @@ def main(
                             f"[人機協作] 請於開啟的瀏覽器手動輸入圖形驗證碼並送出（{stage}）：{url}"
                         ),
                         on_status=output_fn,
-                        captcha_recognizer=AcpCaptchaRecognizer(),
+                        captcha_recognizer=GeminiCaptchaRecognizer(
+                            base_url=config.gemini_api_base_url,
+                            model=config.gemini_model,
+                            notice=output_fn,
+                        ),
                         on_captcha_assisted=lambda stage, url: output_fn(
                             f"[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（{stage}）：{url}"
                         ),
