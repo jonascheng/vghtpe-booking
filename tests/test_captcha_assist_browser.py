@@ -772,9 +772,11 @@ def test_ac20_captcha_branch_never_clicks_presses_or_submits() -> None:
         inspect.getsource(PlaywrightHitlBookingClient._assist_captcha),
         inspect.getsource(PlaywrightHitlBookingClient._announce_captcha),
         inspect.getsource(browser_module._AbortEvent),
+        browser_module._FILL_FORM_JS,
     ]
     for src in pieces:
-        for needle in (".click(", "press(", "Enter\"", "submit(", "keyboard", "dispatch_event"):
+        for needle in (".click(", "press(", "Enter\"", "submit(", "keyboard", "dispatch_event",
+                       "requestSubmit", "fetch(", "XMLHttpRequest", "sendBeacon", "form."):
             assert needle not in src, needle
 
 
@@ -991,3 +993,103 @@ def test_cli_default_path_wires_the_gemini_recognizer_and_the_exact_user_texts(
         "[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（book）：U",
         "[驗證碼代填] 無法自動辨識（辨識逾時），請手動輸入。",
     ]
+
+
+# ---------------------------------------------------------------- second round: n1 / n2 / n3
+
+
+class _StubPage:
+    def __init__(self, wait_error: BaseException | None = None, closed: bool = False) -> None:
+        self.wait_error = wait_error
+        self.closed = closed
+        self.waits = 0
+
+    def wait_for_timeout(self, _ms: float) -> None:
+        self.waits += 1
+        if self.wait_error is not None:
+            raise self.wait_error
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+class TargetClosedError(Exception):
+    """Same class name Playwright uses; the browser code classifies by name."""
+
+
+def test_n1_abort_event_ignores_unrelated_errors_and_stays_unset() -> None:
+    page = _StubPage(wait_error=RuntimeError("something else broke"))
+    event = browser_module._AbortEvent(threading.Event(), page)
+    assert event.is_set() is False
+    assert event.is_set() is False
+
+
+def test_n1_abort_event_sets_when_the_page_is_closed() -> None:
+    assert browser_module._AbortEvent(threading.Event(), _StubPage(closed=True)).is_set() is True
+    closed_error = TargetClosedError("Target page, context or browser has been closed")
+    assert browser_module._AbortEvent(
+        threading.Event(), _StubPage(wait_error=closed_error)
+    ).is_set() is True
+    # an unrelated error while the page IS closed still means abort
+    assert browser_module._AbortEvent(
+        threading.Event(), _StubPage(wait_error=RuntimeError("x"), closed=True)
+    ).is_set() is True
+
+
+def test_n1_abort_event_follows_the_stop_event() -> None:
+    stop = threading.Event()
+    event = browser_module._AbortEvent(stop, _StubPage())
+    assert event.is_set() is False
+    stop.set()
+    assert event.is_set() is True
+
+
+def test_n1_recognize_docstring_states_the_thread_rule() -> None:
+    from vghtpe_booking.captcha_assist import CaptchaRecognizer
+
+    doc = CaptchaRecognizer.recognize.__doc__ or ""
+    assert "is_set()" in doc and "thread" in doc
+
+
+def test_n2_abort_event_wait_agrees_with_is_set() -> None:
+    stop = threading.Event()
+    event = browser_module._AbortEvent(stop, _StubPage())
+    t0 = time.monotonic()
+    assert event.wait(0.2) is False
+    assert 0.15 <= time.monotonic() - t0 < 1.0
+    threading.Timer(0.2, stop.set).start()
+    t0 = time.monotonic()
+    assert event.wait(5.0) is True
+    assert time.monotonic() - t0 < 1.5
+    assert browser_module._AbortEvent(threading.Event(), _StubPage(closed=True)).wait(5.0) is True
+
+
+def test_n3_fill_dispatches_an_input_event_and_does_not_submit(server: FakeVghtpeServer) -> None:
+    h = Harness(server)
+    seen: dict[str, Any] = {}
+
+    def on_assisted(stage: str) -> None:
+        seen["input_events"] = h.page.evaluate("window.__inputEvents || 0")
+        seen["posts"] = h.posts()
+        h.submit(stage)
+
+    h.on_assisted_extra = on_assisted
+    init = (
+        "document.addEventListener('DOMContentLoaded',()=>{window.__inputEvents=0;"
+        "const i=document.querySelector('input[name=\"inputCode\"]');"
+        "i.addEventListener('input',()=>{window.__inputEvents++;});});"
+    )
+    h.init_script = init
+    client = h.make_client(FakeRecognizer("1234"))
+    with _req() as req, client:
+        result = client.book(req)
+    assert seen["input_events"] >= 1
+    assert seen["posts"] == []
+    assert result.success is True
+
+
+def test_n3_fill_is_one_page_evaluate_and_never_resolves_the_field_twice() -> None:
+    src = inspect.getsource(PlaywrightHitlBookingClient._assist_captcha)
+    assert src.count("page.evaluate(") == 1
+    for step in (".fill(", ".focus(", ".select_text(", ".input_value("):
+        assert step not in src, step

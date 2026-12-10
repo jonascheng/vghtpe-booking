@@ -60,6 +60,24 @@ _SLOT_STATUS_TO_FAILURE: dict[ClinicSlotStatus, FailureReason] = {
 }
 
 
+_FILL_FORM_JS = """
+({url, src, code, inputSel, imgSel}) => {
+  const input = document.querySelector(inputSel);
+  const img = document.querySelector(imgSel);
+  if (location.href !== url || !input || !img || img.getAttribute('src') !== src) {
+    return 'discard';
+  }
+  if (input.value !== '') {
+    return 'not-empty';
+  }
+  input.value = code;
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.focus();
+  input.select();
+  return 'filled';
+}
+"""
+
 _ASSIST_FILLED = object()
 _ASSIST_DISCARDED = object()
 
@@ -82,11 +100,27 @@ class _AbortEvent(threading.Event):
             return True
         try:
             self._page.wait_for_timeout(1)
-            if self._page.is_closed():
-                self.set()
-        except Exception:
+            closed = bool(self._page.is_closed())
+        except Exception as exc:
+            closed = _is_target_closed_error(exc) or self._page_is_closed()
+        if closed:
             self.set()
         return super().is_set()
+
+    def _page_is_closed(self) -> bool:
+        try:
+            return bool(self._page.is_closed())
+        except Exception:
+            return False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Poll ``is_set`` so a waiting caller also notices a stop or a closed page."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
 
 
 class _RateLimitedError(RuntimeError):
@@ -441,24 +475,24 @@ class PlaywrightHitlBookingClient:
             return REASON_SERVICE_ERROR
         self._check_aborted()
         try:
-            field = page.locator(sel.input_code).first
-            image_now = page.locator(sel.captcha_img).first
-            same_form = (
-                page.url == shot_url
-                and field.count() > 0
-                and image_now.count() > 0
-                and image_now.get_attribute("src", timeout=1000.0) == shot_src
+            # One in-page step: compare, check empty, fill, focus, select. Nothing is submitted.
+            verdict = page.evaluate(
+                _FILL_FORM_JS,
+                {
+                    "url": shot_url,
+                    "src": shot_src,
+                    "code": code,
+                    "inputSel": sel.input_code,
+                    "imgSel": sel.captcha_img,
+                },
             )
-            if not same_form:
-                return _ASSIST_DISCARDED
-            if field.input_value() != "":
-                return REASON_FIELD_NOT_EMPTY
-            field.fill(code)
-            field.focus()
-            field.select_text()
         except Exception as exc:
             if _is_target_closed_error(exc):
                 raise
+            return _ASSIST_DISCARDED
+        if verdict == "not-empty":
+            return REASON_FIELD_NOT_EMPTY
+        if verdict != "filled":
             return _ASSIST_DISCARDED
         return _ASSIST_FILLED
 

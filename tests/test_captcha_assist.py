@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
+import os
 import socket
+import ssl
 import threading
 import time
 from typing import Any
@@ -12,7 +15,12 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests.fake_gemini_server import FAKE_KEY, FakeGeminiServer, ok_body
+from tests.fake_gemini_server import (
+    FAKE_KEY,
+    FakeGeminiServer,
+    make_test_certificate,
+    ok_body,
+)
 from vghtpe_booking.captcha_assist import (
     CAPTCHA_PROMPT,
     NOTICE_NO_KEY,
@@ -499,3 +507,180 @@ def test_m7_user_facing_formats_are_single_sourced() -> None:
     assert ASSIST_FAILED_FORMAT.format(reason="辨識逾時") == (
         "[驗證碼代填] 無法自動辨識（辨識逾時），請手動輸入。"
     )
+
+
+# ------------------------------------------------------------------ B1: https path
+
+
+@pytest.fixture(scope="module")
+def tls_files(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
+    try:
+        return make_test_certificate(str(tmp_path_factory.mktemp("tls")))
+    except (FileNotFoundError, OSError) as exc:  # no openssl CLI on this machine
+        pytest.skip(f"cannot create a test certificate: {exc}")
+
+
+@pytest.fixture
+def tls_srv(tls_files: tuple[str, str]) -> Any:
+    with FakeGeminiServer(tls=tls_files) as server:
+        yield server
+
+
+def _tls_rec(
+    srv: FakeGeminiServer, tls_files: tuple[str, str], **kw: Any
+) -> GeminiCaptchaRecognizer:
+    # Verification stays ON; the test only chooses which certificate it trusts.
+    context = ssl.create_default_context(cafile=tls_files[0])
+    kw.setdefault("env", {"GEMINI_API_KEY": FAKE_KEY})
+    return GeminiCaptchaRecognizer(base_url=srv.base_url, ssl_context=context, **kw)
+
+
+def test_b1_https_base_url_is_the_test_scheme_and_localhost(tls_srv: FakeGeminiServer) -> None:
+    assert tls_srv.base_url.startswith("https://localhost:")
+    VghtpeConfig(gemini_api_base_url=tls_srv.base_url)  # accepted without relaxing validation
+
+
+def test_b1_https_normal_request_returns_text_and_shape_is_unchanged(
+    tls_srv: FakeGeminiServer, tls_files: tuple[str, str]
+) -> None:
+    assert _tls_rec(tls_srv, tls_files).recognize(PNG, 5.0) == "1234"
+    req = tls_srv.requests[0]
+    assert req.method == "POST"
+    assert urlsplit(req.path).path == "/models/gemini-4-hydrogen:generateContent"
+    assert req.headers["x-goog-api-key"] == FAKE_KEY
+    assert FAKE_KEY not in req.path and FAKE_KEY.encode() not in req.body
+
+
+def test_b1_https_default_verification_is_on_and_rejects_an_untrusted_certificate(
+    tls_srv: FakeGeminiServer,
+) -> None:
+    rec = GeminiCaptchaRecognizer(base_url=tls_srv.base_url, env={"GEMINI_API_KEY": FAKE_KEY})
+    with pytest.raises(CaptchaAssistError) as err:
+        rec.recognize(PNG, 5.0)
+    assert err.value.reason == REASON_SERVICE_ERROR
+    assert tls_srv.count() == 0  # the handshake failed, so the request (and key) never left
+
+
+def test_b1_https_non_200_is_a_service_error(
+    tls_srv: FakeGeminiServer, tls_files: tuple[str, str]
+) -> None:
+    tls_srv.set(status=400, body=b'{"error":{"code":400}}')
+    with pytest.raises(CaptchaAssistError) as err:
+        _tls_rec(tls_srv, tls_files).recognize(PNG, 5.0)
+    assert err.value.reason == REASON_SERVICE_ERROR
+    assert tls_srv.count() == 1
+
+
+def test_b1_https_slow_response_times_out_and_leaves_no_thread(
+    tls_srv: FakeGeminiServer, tls_files: tuple[str, str]
+) -> None:
+    tls_srv.set(body=_drip_body(), drip=0.3)
+    t0 = time.monotonic()
+    with pytest.raises(CaptchaAssistError) as err:
+        _tls_rec(tls_srv, tls_files).recognize(PNG, 1.5)
+    assert err.value.reason == REASON_TIMEOUT
+    assert time.monotonic() - t0 < 2.0
+    deadline = time.monotonic() + 1.0
+    while _request_threads() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _request_threads() == []
+
+
+def test_b1_https_stop_event_aborts_within_a_second_and_leaves_no_thread(
+    tls_srv: FakeGeminiServer, tls_files: tuple[str, str]
+) -> None:
+    tls_srv.set(body=_drip_body(), drip=0.3)
+    stop = threading.Event()
+    threading.Timer(0.5, stop.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(InterruptedError):
+        _tls_rec(tls_srv, tls_files).recognize(PNG, 10.0, stop)
+    assert time.monotonic() - t0 < 1.0 + 0.5
+    deadline = time.monotonic() + 1.0
+    while _request_threads() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _request_threads() == []
+
+
+def _open_fds() -> int:
+    gc.collect()  # drop unreachable SSL objects whose descriptors are still held
+    return len(os.listdir("/dev/fd"))
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_b1_no_file_descriptor_leak_across_ok_error_slow_and_stop(
+    scheme: str, tls_files: tuple[str, str]
+) -> None:
+    tls = tls_files if scheme == "https" else None
+    with FakeGeminiServer(tls=tls) as server:
+        def rec() -> GeminiCaptchaRecognizer:
+            if tls is None:
+                return _rec(server)
+            return _tls_rec(server, tls_files)
+
+        def one_round() -> None:
+            server.set()
+            rec().recognize(PNG, 5.0)
+            server.set(status=500, body=b"{}")
+            with pytest.raises(CaptchaAssistError):
+                rec().recognize(PNG, 5.0)
+            server.set(body=_drip_body(), drip=0.3)
+            with pytest.raises(CaptchaAssistError):
+                rec().recognize(PNG, 0.6)
+            stop = threading.Event()
+            threading.Timer(0.3, stop.set).start()
+            with pytest.raises(InterruptedError):
+                rec().recognize(PNG, 5.0, stop)
+
+        one_round()  # warm-up: lazily opened descriptors settle
+        time.sleep(0.5)
+        before = _open_fds()
+        for _ in range(3):
+            one_round()
+        time.sleep(1.0)
+        assert _open_fds() - before <= 1
+
+
+# ------------------------------------------------------------------ n4: no secrets in tracebacks
+
+
+def _frame_locals(tb: Any) -> list[Any]:
+    values: list[Any] = []
+    while tb is not None:
+        values.extend(tb.tb_frame.f_locals.values())
+        tb = tb.tb_next
+    return values
+
+
+def _leaks_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_leaks_key(k) or _leaks_key(v) for k, v in value.items())
+    if isinstance(value, (list, tuple, set)):
+        return any(_leaks_key(v) for v in value)
+    if isinstance(value, bytes):
+        return FAKE_KEY.encode() in value
+    return FAKE_KEY in (value if isinstance(value, str) else repr(value))
+
+
+@pytest.mark.parametrize("kind", ["500", "refused", "timeout", "not-json"])
+def test_n4_raised_error_traceback_frames_hold_no_key(srv: FakeGeminiServer, kind: str) -> None:
+    rec = _rec(srv)
+    if kind == "500":
+        srv.set(status=500, body=b"{}")
+    elif kind == "not-json":
+        srv.set(body=b"<html>")
+    elif kind == "timeout":
+        srv.set(delay=3.0)
+    else:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        rec = GeminiCaptchaRecognizer(
+            base_url=f"http://127.0.0.1:{port}", env={"GEMINI_API_KEY": FAKE_KEY}
+        )
+    with pytest.raises(CaptchaAssistError) as err:
+        rec.recognize(PNG, 0.5 if kind == "timeout" else 5.0)
+    frames = _frame_locals(err.value.__traceback__)
+    assert frames  # the check looked at something
+    assert not any(_leaks_key(v) for v in frames)

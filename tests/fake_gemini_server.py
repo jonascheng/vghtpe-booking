@@ -7,12 +7,31 @@ Never talks to the real service; all keys used with it are obvious fake values.
 from __future__ import annotations
 
 import json
+import shutil
+import ssl
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
 from typing import Any
+
+
+def make_test_certificate(directory: str) -> tuple[str, str]:
+    """TEST-ONLY self-signed certificate for CN/SAN ``localhost`` (needs the openssl CLI)."""
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise FileNotFoundError("openssl command line tool not found")
+    cert, key = f"{directory}/test-only-cert.pem", f"{directory}/test-only-key.pem"
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+         "-keyout", key, "-out", cert, "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=DNS:localhost"],
+        check=True, capture_output=True,
+    )
+    return cert, key
+
 
 FAKE_KEY = "FAKE-TEST-KEY-not-a-real-secret-0000"
 
@@ -47,7 +66,12 @@ class Behavior:
 
 
 class FakeGeminiServer:
-    def __init__(self, behavior: Behavior | None = None) -> None:
+    def __init__(
+        self,
+        behavior: Behavior | None = None,
+        tls: tuple[str, str] | None = None,
+    ) -> None:
+        self._tls = tls
         self.behavior = behavior or Behavior()
         self.requests: list[RecordedRequest] = []
         self._lock = threading.Lock()
@@ -98,11 +122,20 @@ class FakeGeminiServer:
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._httpd.daemon_threads = True
+        if tls is not None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(tls[0], tls[1])
+            self._httpd.socket = context.wrap_socket(
+                self._httpd.socket, server_side=True, do_handshake_on_connect=False
+            )
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self._httpd.server_address[1]}"
+        port = self._httpd.server_address[1]
+        if self._tls is not None:
+            return f"https://localhost:{port}"
+        return f"http://127.0.0.1:{port}"
 
     def set(self, **kwargs: Any) -> None:
         with self._lock:

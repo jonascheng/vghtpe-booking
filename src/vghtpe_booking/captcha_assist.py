@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -81,7 +82,11 @@ class CaptchaRecognizer(Protocol):
         timeout_seconds: float,
         stop_event: threading.Event | None = None,
     ) -> str:
-        """Return the raw reply text or raise ``CaptchaAssistError``/``InterruptedError``."""
+        """Return the raw reply text or raise ``CaptchaAssistError``/``InterruptedError``.
+
+        ``stop_event.is_set()`` (and ``wait()``) must only be called on the thread that called
+        ``recognize``: the browser side may touch the page from there, never from another thread.
+        """
         ...
 
     def close(self) -> None:
@@ -125,7 +130,11 @@ class GeminiCaptchaRecognizer:
         model: str = DEFAULT_GEMINI_MODEL,
         env: Mapping[str, str] | None = None,
         notice: Callable[[str], None] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
+        # ``ssl_context`` lets tests trust a throwaway certificate; None means the system
+        # default context with full verification. Never read from env or config.
+        self._ssl_context = ssl_context
         self._base_url = validate_gemini_api_base_url(base_url)
         self._model = validate_gemini_model(model)
         source = os.environ if env is None else env
@@ -186,7 +195,9 @@ class GeminiCaptchaRecognizer:
                 outcome.abort()
                 raise CaptchaAssistError(REASON_TIMEOUT)
         if outcome.error is not None:
-            raise outcome.error
+            # A fresh error object: the worker's one would drag its traceback (and the
+            # request frame's locals, which include the key header) along.
+            raise CaptchaAssistError(outcome.error.reason)
         return outcome.text or ""
 
     # -- HTTP ---------------------------------------------------------------------------
@@ -222,15 +233,20 @@ class GeminiCaptchaRecognizer:
             remaining = self._remaining(deadline, outcome)
             connection: http.client.HTTPConnection
             if parts.scheme.lower() == "https":
-                connection = http.client.HTTPSConnection(host, parts.port, timeout=remaining)
+                connection = http.client.HTTPSConnection(
+                    host, parts.port, timeout=remaining, context=self._ssl_context
+                )
             else:
                 connection = http.client.HTTPConnection(host, parts.port, timeout=remaining)
             try:
                 connection.connect()
-                if connection.sock is not None:
-                    # A dup: http.client may close its own socket object once the response is
-                    # headed for close, but the waiting thread still needs a handle to shut down.
-                    outcome.sock = connection.sock.dup()
+                live = connection.sock
+                if live is not None:
+                    # A separate handle on the same TCP connection: http.client may close its own
+                    # socket object once the response is headed for close, but the waiting thread
+                    # still needs something to shut down. ``dup()`` is not implemented for
+                    # ssl.SSLSocket, so duplicate the file descriptor instead (works for both).
+                    outcome.sock = socket.fromfd(live.fileno(), live.family, live.type)
                 if outcome.cancelled.is_set():
                     raise CaptchaAssistError(REASON_TIMEOUT)
                 connection.request("POST", path, body=body, headers=headers)
