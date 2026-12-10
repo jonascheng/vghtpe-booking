@@ -1093,3 +1093,101 @@ def test_n3_fill_is_one_page_evaluate_and_never_resolves_the_field_twice() -> No
     assert src.count("page.evaluate(") == 1
     for step in (".fill(", ".focus(", ".select_text(", ".input_value("):
         assert step not in src, step
+
+
+# ------------------------------------------------ review r1 (supplementary): behaviour tests
+
+_EVENT_PROBE = """
+(() => {
+  const rec = [], calls = [];
+  window.__rec = rec; window.__calls = calls;
+  window.__reset = () => { rec.length = 0; calls.length = 0; };
+  const types = ['input', 'beforeinput', 'change', 'keydown', 'keypress', 'keyup', 'click',
+    'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'submit', 'reset',
+    'focus', 'focusin', 'blur', 'focusout', 'select'];
+  for (const t of types) {
+    document.addEventListener(t, (e) => {
+      const n = e.target && (e.target.name || e.target.id || e.target.tagName) || '';
+      rec.push(t + ':' + n);
+    }, true);
+  }
+  const wrap = (obj, name, label) => {
+    const orig = obj[name];
+    obj[name] = function (...args) { calls.push(label); return orig.apply(this, args); };
+  };
+  wrap(HTMLFormElement.prototype, 'submit', 'form.submit');
+  wrap(HTMLFormElement.prototype, 'requestSubmit', 'form.requestSubmit');
+  wrap(window, 'fetch', 'fetch');
+  wrap(XMLHttpRequest.prototype, 'send', 'xhr.send');
+  wrap(navigator, 'sendBeacon', 'sendBeacon');
+})();
+"""
+_ALLOWED_FILL_EVENTS = {"input", "focus", "focusin", "blur", "focusout", "select"}
+_CANCEL_KEY = "2026122004601"
+
+
+def _run_stage(h: Harness, server: FakeVghtpeServer, stage: str, **cfg: Any) -> Any:
+    if stage == "cancel_query":
+        server.state.booked_keys.add(_CANCEL_KEY)
+    client = h.make_client(FakeRecognizer("1234"), config=_cfg(server, **cfg))
+    with _req() as req, client:
+        return client.book(req) if stage == "book" else client.cancel(req)
+
+
+@pytest.mark.parametrize("stage", ["book", "cancel_query"])
+def test_r1_fill_step_emits_only_input_and_focus_events_and_calls_nothing_that_sends(
+    server: FakeVghtpeServer, stage: str
+) -> None:
+    h = Harness(server, init_script=_EVENT_PROBE)
+    seen: dict[str, Any] = {}
+
+    def on_assisted(_stage: str) -> None:
+        seen["rec"] = h.page.evaluate("window.__rec")
+        seen["calls"] = h.page.evaluate("window.__calls")
+        seen["value"] = _field(h.page, "inputCode")
+        seen["posts"] = h.posts()
+
+    h.on_assisted_extra = on_assisted
+    recognizer = FakeRecognizer("1234", hook=lambda: h.page.evaluate("window.__reset()"))
+    if stage == "cancel_query":
+        server.state.booked_keys.add(_CANCEL_KEY)
+    client = h.make_client(recognizer, config=_cfg(server, hitl_timeout_seconds=2.0))
+    with _req() as req, client:
+        result = client.book(req) if stage == "book" else client.cancel(req)
+    assert seen["value"] == "1234"
+    # Moving focus makes the browser itself commit the previously edited field (a native
+    # ``change`` on that other field, same as the old fill()+focus() flow); anything else, and
+    # any ``change`` on the captcha field, must not appear.
+    events = [tuple(entry.split(":", 1)) for entry in seen["rec"]]
+    types = [t for t, target in events if not (t == "change" and target != "inputCode")]
+    assert "input" in types, seen["rec"]
+    assert set(types) <= _ALLOWED_FILL_EVENTS, seen["rec"]
+    assert [t for t, target in events if t == "change" and target == "inputCode"] == []
+    assert seen["calls"] == []
+    assert seen["posts"] == []
+    assert result.success is False and result.failure_reason == FailureReason.TIMEOUT
+
+
+_SUBMIT_ON_EVENT = """
+document.addEventListener('DOMContentLoaded', () => {
+  const i = document.querySelector('input[name="inputCode"]');
+  if (!i || !i.form) { return; }
+  i.addEventListener('change', () => { HTMLFormElement.prototype.submit.call(i.form); });
+  i.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { HTMLFormElement.prototype.submit.call(i.form); }
+  });
+});
+"""
+
+
+@pytest.mark.parametrize("stage", ["book", "cancel_query"])
+def test_r1_page_that_submits_on_change_or_enter_keydown_still_gets_zero_posts(
+    server: FakeVghtpeServer, stage: str
+) -> None:
+    h = Harness(server, init_script=_SUBMIT_ON_EVENT)
+    seen: dict[str, Any] = {}
+    h.on_assisted_extra = lambda _s: seen.update(value=_field(h.page, "inputCode"))
+    result = _run_stage(h, server, stage, hitl_timeout_seconds=2.0)
+    assert seen["value"] == "1234"
+    assert result.success is False and result.failure_reason == FailureReason.TIMEOUT
+    assert h.posts() == []
