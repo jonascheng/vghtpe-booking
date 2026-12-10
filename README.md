@@ -52,6 +52,7 @@ uv run python -m vghtpe_booking
 - **前置**：在 repo 根目錄的 `.env` 放一行 `GEMINI_API_KEY=你的金鑰`（`.env` 已被 `.gitignore` 排除；建議 `chmod 600 .env`）。執行時用 `uv run --env-file .env python -m vghtpe_booking` 載入（程式只讀環境變數，不讀 `.env`）。不要把金鑰寫在命令列。沒有開關或 CLI 參數；模型預設 `gemini-4-hydrogen`，可在 `VghtpeConfig.gemini_model` 改。
 - **隱私**：驗證碼圖會送到 Google Gemini API；只送圖與固定提示詞，不含網址、cookie、階段名或任何個資。**免費層級的內容會被 Google 用於改進產品**，付費層級不會（見 [ADR 0001](docs/adr/0001-captcha-assist-human-submit.md)）。Google 那端的留存本工具管不到。
 - **退回手動**：沒設金鑰（預熱時就會先預告一次）、逾時（預設 10 秒）、服務錯誤、模型回的不是 3 到 8 個英數字元（含模型拒絕作答）、截圖失敗、驗證碼欄已有內容時，會先印 `[驗證碼代填] 無法自動辨識（原因），請手動輸入。`，再回到原本的手動提示，掛號結果不受影響。每張驗證碼至多一個請求，不重試。
+- **邊界（請知悉）**：代填時工具設定驗證碼欄的值，並對該欄發出一個 `input` 事件，讓頁面知道值變了；工具本身不點送出、不按 Enter、不呼叫送出。但院方頁面若自己寫了「驗證碼欄一變動就送出表單」的腳本，代填當下頁面會自行送出，你來不及核對。本機假站驗過會如此；實站是否有這類腳本沒有驗過。你可以用瀏覽器開發者工具檢查 `inputCode` 欄的事件監聽器。維持現狀是 Jonas 2026-12-10 的決定（見 [ADR 0001](docs/adr/0001-captcha-assist-human-submit.md)）。
 - **不做的事**：不自動送出、不處理 Cloudflare 驗證、被站方退回後不自動重辨（取消階段你選擇重試時才會對新圖再代填一次）。
 
 ### CLI 參數一覽
