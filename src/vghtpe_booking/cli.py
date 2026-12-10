@@ -11,7 +11,11 @@ from collections.abc import Callable, Sequence
 from datetime import date, datetime
 
 from vghtpe_booking.browser import BookingClient, PlaywrightHitlBookingClient
-from vghtpe_booking.captcha_assist import GeminiCaptchaRecognizer
+from vghtpe_booking.captcha_assist import (
+    ASSIST_FAILED_FORMAT,
+    ASSISTED_FORMAT,
+    GeminiCaptchaRecognizer,
+)
 from vghtpe_booking.console import (
     InputFn,
     OutputFn,
@@ -269,6 +273,38 @@ def _validate_cli_args(
     return config
 
 
+def _make_default_client(
+    config: VghtpeConfig,
+    output_fn: OutputFn,
+    stop_event: threading.Event | None,
+    sleep_fn: SleepFn | None,
+) -> PlaywrightHitlBookingClient:
+    """Production client: manual prompts plus the Gemini captcha-assist recognizer."""
+    return PlaywrightHitlBookingClient(
+        config=config,
+        on_cloudflare_challenge=lambda stage, url: output_fn(
+            f"[人機協作] 偵測到 Cloudflare 驗證（{stage}），請於開啟的瀏覽器手動完成驗證：{url}"
+        ),
+        on_captcha_required=lambda stage, url: output_fn(
+            f"[人機協作] 請於開啟的瀏覽器手動輸入圖形驗證碼並送出（{stage}）：{url}"
+        ),
+        on_status=output_fn,
+        captcha_recognizer=GeminiCaptchaRecognizer(
+            base_url=config.gemini_api_base_url,
+            model=config.gemini_model,
+            notice=output_fn,
+        ),
+        on_captcha_assisted=lambda stage, url: output_fn(
+            ASSISTED_FORMAT.format(stage=stage, url=url)
+        ),
+        on_captcha_assist_failed=lambda reason: output_fn(
+            ASSIST_FAILED_FORMAT.format(reason=reason)
+        ),
+        stop_event=stop_event,
+        sleep_fn=sleep_fn,
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     input_fn: InputFn = input,
@@ -324,30 +360,7 @@ def main(
                 if client_factory is not None:
                     client = client_factory(config)
                 else:
-                    client = PlaywrightHitlBookingClient(
-                        config=config,
-                        on_cloudflare_challenge=lambda stage, url: output_fn(
-                            f"[人機協作] 偵測到 Cloudflare 驗證（{stage}），"
-                            f"請於開啟的瀏覽器手動完成驗證：{url}"
-                        ),
-                        on_captcha_required=lambda stage, url: output_fn(
-                            f"[人機協作] 請於開啟的瀏覽器手動輸入圖形驗證碼並送出（{stage}）：{url}"
-                        ),
-                        on_status=output_fn,
-                        captcha_recognizer=GeminiCaptchaRecognizer(
-                            base_url=config.gemini_api_base_url,
-                            model=config.gemini_model,
-                            notice=output_fn,
-                        ),
-                        on_captcha_assisted=lambda stage, url: output_fn(
-                            f"[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（{stage}）：{url}"
-                        ),
-                        on_captcha_assist_failed=lambda reason: output_fn(
-                            f"[驗證碼代填] 無法自動辨識（{reason}），請手動輸入。"
-                        ),
-                        stop_event=stop_event,
-                        sleep_fn=sleep_fn,
-                    )
+                    client = _make_default_client(config, output_fn, stop_event, sleep_fn)
 
                 with contextlib.closing(client):
                     orchestrator = BookingOrchestrator(

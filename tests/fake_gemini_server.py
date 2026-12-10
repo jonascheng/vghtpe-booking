@@ -43,6 +43,7 @@ class Behavior:
     content_type: str = "application/json"
     delay: float = 0.0
     headers: dict[str, str] = field(default_factory=dict)
+    drip: float = 0.0  # seconds between single body bytes (0 = send at once)
 
 
 class FakeGeminiServer:
@@ -76,7 +77,14 @@ class FakeGeminiServer:
                     for k, v in beh.headers.items():
                         self.send_header(k, v)
                     self.end_headers()
-                    self.wfile.write(beh.body)
+                    if beh.drip:
+                        for i in range(len(beh.body)):
+                            self.wfile.write(beh.body[i : i + 1])
+                            self.wfile.flush()
+                            if outer.release.wait(beh.drip):
+                                break
+                    else:
+                        self.wfile.write(beh.body)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 

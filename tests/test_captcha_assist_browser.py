@@ -157,7 +157,7 @@ class Harness:
             on_captcha_assisted=kwargs.pop("on_captcha_assisted", on_assisted),
             on_captcha_assist_failed=on_failed,
             on_captcha_required=on_manual,
-            sleep_fn=lambda _s: None,
+            sleep_fn=kwargs.pop("sleep_fn", lambda _s: None),
             browser_launcher=_launcher(self.init_script),
             **kwargs,
         )
@@ -245,6 +245,7 @@ def test_ac1_to_ac5_book_assist_fills_focuses_waits_for_human_and_prints_exact_l
     assert rec.calls == 1
     assert seen["others"]["pid"] == "A123456789"  # same-write: other fields untouched
     assert seen["others"]["pbirth_mm"] == "05"
+    assert seen["others"]["pbirth_dd"] == "20"
     assert 0 < rec.timeouts[0] <= 10.0
 
 
@@ -473,7 +474,7 @@ def test_ac8_user_submits_during_recognition_result_is_discarded(
 
 
 def test_ac9_stop_event_during_recognition_aborts_fast(
-    server: FakeVghtpeServer, gem: FakeGeminiServer
+    server: FakeVghtpeServer, gem: FakeGeminiServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
     gem.set(delay=20.0)
     h = Harness(server)
@@ -498,6 +499,8 @@ def test_ac9_stop_event_during_recognition_aborts_fast(
     assert result.success is False
     assert result.failure_reason == FailureReason.USER_ABORTED
     assert marks["returned"] - marks["set"] < 1.0
+    assert h.failed == [] and h.manual == [] and h.assisted == []  # M4: no fallback wording
+    assert capsys.readouterr().out == ""
 
 
 # ---------------------------------------------------------------- AC10 / AC11 cancel
@@ -674,13 +677,6 @@ def test_ac17_no_key_prewarm_announces_once_and_never_connects(
     assert gem.count() == 0
 
 
-def test_ac17_cli_wiring_prints_the_notice_through_output_fn() -> None:
-    from vghtpe_booking import cli
-
-    src = inspect.getsource(cli)
-    assert "notice=output_fn" in src and "GeminiCaptchaRecognizer(" in src
-
-
 def _fallback_run_with_prewarm(
     server: FakeVghtpeServer, rec: Any
 ) -> tuple[Harness, Any, list[str]]:
@@ -758,12 +754,20 @@ def test_no_captcha_on_the_page_takes_the_plain_submit_branch_with_zero_requests
 # ---------------------------------------------------------------- AC20 + config
 
 
-def test_ac20_assist_code_never_clicks_presses_or_submits() -> None:
-    src = inspect.getsource(PlaywrightHitlBookingClient._assist_captcha) + inspect.getsource(
-        PlaywrightHitlBookingClient._announce_captcha
-    )
-    for needle in (".click(", "press(", "Enter\"", "submit(", "keyboard", "dispatch_event"):
-        assert needle not in src
+def test_ac20_captcha_branch_never_clicks_presses_or_submits() -> None:
+    wait_src = inspect.getsource(PlaywrightHitlBookingClient._wait_for_captcha_submission)
+    marker = "Image CAPTCHA detected"
+    assert marker in wait_src
+    captcha_branch = wait_src[wait_src.index(marker):]  # excludes the no-captcha submit branch
+    pieces = [
+        captcha_branch,
+        inspect.getsource(PlaywrightHitlBookingClient._assist_captcha),
+        inspect.getsource(PlaywrightHitlBookingClient._announce_captcha),
+        inspect.getsource(browser_module._AbortEvent),
+    ]
+    for src in pieces:
+        for needle in (".click(", "press(", "Enter\"", "submit(", "keyboard", "dispatch_event"):
+            assert needle not in src, needle
 
 
 def test_config_captcha_assist_timeout_default_and_validation() -> None:
@@ -771,3 +775,204 @@ def test_config_captcha_assist_timeout_default_and_validation() -> None:
     for bad in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="captcha_assist_timeout_seconds"):
             VghtpeConfig(captcha_assist_timeout_seconds=bad)
+
+
+# ---------------------------------------------------------------- review r1: M1 / M2 / M3
+
+
+def _cfg(server: FakeVghtpeServer, **kw: Any) -> VghtpeConfig:
+    base: dict[str, Any] = dict(
+        base_url=server.base_url, browser_channel=None, headless=True,
+        allow_live_hospital=False, hitl_timeout_seconds=30.0,
+    )
+    base.update(kw)
+    return VghtpeConfig(**base)
+
+
+def test_ac2b_book_filled_but_nobody_submits_times_out_with_zero_posts(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
+) -> None:
+    h = Harness(server)
+    seen: list[str] = []
+    h.on_assisted_extra = lambda _stage: seen.append(_field(h.page, "inputCode"))
+    client = h.make_client(_real(gem), config=_cfg(server, hitl_timeout_seconds=2.0))
+    with _req() as req, client:
+        result = client.book(req)
+    assert seen == ["1234"]
+    assert result.success is False and result.failure_reason == FailureReason.TIMEOUT
+    assert h.posts() == []
+    assert gem.count() == 1
+
+
+def test_ac2b_cancel_filled_but_nobody_submits_times_out_with_zero_posts(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
+) -> None:
+    server.state.booked_keys.add("2026122004601")
+    h = Harness(server)
+    seen: list[str] = []
+    h.on_assisted_extra = lambda _stage: seen.append(_field(h.page, "inputCode"))
+    client = h.make_client(_real(gem), config=_cfg(server, hitl_timeout_seconds=2.0))
+    with _req() as req, client:
+        result = client.cancel(req)
+    assert seen == ["1234"]
+    assert result.success is False and result.failure_reason == FailureReason.TIMEOUT
+    assert h.posts() == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "document.querySelector('img[src*=\"captcha.jpg\"]').src += '&n=2'",
+        "history.pushState({}, '', location.pathname + '?renewed=1')",
+    ],
+    ids=["img-src-changed", "url-changed"],
+)
+def test_ac8b_new_captcha_form_during_recognition_discards_old_result(
+    server: FakeVghtpeServer, change: str
+) -> None:
+    h = Harness(server)
+    seen: dict[str, Any] = {}
+
+    def renew() -> None:
+        h.page.evaluate(change)
+        seen["renewed"] = True
+
+    rec = FakeRecognizer("9999", hook=renew)
+
+    def on_sleep(_s: float) -> None:  # the human's turn: runs only once the form was renewed
+        if seen.get("renewed") and "value" not in seen:
+            seen["value"] = _field(h.page, "inputCode")
+            h.type_code_and_submit("book", server.state.expected_captcha)
+
+    client = h.make_client(rec, sleep_fn=on_sleep)
+    with _req() as req, client:
+        result = client.book(req)
+    assert seen["value"] == ""  # stale result was not written into the new form
+    assert h.assisted == [] and h.failed == [] and h.manual == []
+    assert result.success is True
+
+
+def test_m3_unchanged_form_still_fills(server: FakeVghtpeServer) -> None:
+    h = Harness(server)
+    seen: list[str] = []
+
+    def extra(stage: str) -> None:
+        seen.append(_field(h.page, "inputCode"))
+        h.submit(stage)
+
+    h.on_assisted_extra = extra
+    client = h.make_client(FakeRecognizer("1234", hook=lambda: h.page.evaluate("1+1")))
+    with _req() as req, client:
+        client.book(req)
+    assert seen == ["1234"]
+
+
+def _close_page_then_recognize(
+    h: Harness, rec: GeminiCaptchaRecognizer, marks: dict[str, float]
+) -> None:
+    orig = rec.recognize
+
+    def recognize(png: bytes, timeout: float, ev: threading.Event | None = None) -> str:
+        h.page.close()
+        marks["closed"] = time.monotonic()
+        return orig(png, timeout, ev)
+
+    rec.recognize = recognize  # type: ignore[method-assign]
+
+
+def test_ac9b_page_closed_during_recognition_returns_fast_like_base_without_fallback_text(
+    server: FakeVghtpeServer, gem: FakeGeminiServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # base behaviour: the user closes the page while waiting to submit (no recognizer)
+    hb = Harness(server)
+    hb.on_manual_extra = lambda _stage: hb.page.close()
+    base_client = hb.make_client(None)
+    with _req() as req, base_client:
+        base = base_client.book(req)
+    capsys.readouterr()
+
+    gem.set(delay=30.0)
+    h = Harness(server)
+    rec = _real(gem)
+    marks: dict[str, float] = {}
+    client = h.make_client(rec)
+    _close_page_then_recognize(h, rec, marks)
+    with _req() as req, client:
+        result = client.book(req)
+        marks["returned"] = time.monotonic()
+    assert marks["returned"] - marks["closed"] < 1.0
+    assert (result.success, result.failure_reason) == (base.success, base.failure_reason)
+    assert result.failure_reason == FailureReason.USER_ABORTED
+    assert h.failed == [] and h.manual == [] and h.assisted == []
+    assert capsys.readouterr().out == ""
+
+
+def test_keyboard_interrupt_during_recognition_is_user_abort_without_fallback_text(
+    server: FakeVghtpeServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    h = Harness(server)
+    client = h.make_client(FakeRecognizer(KeyboardInterrupt()))
+    with _req() as req, client:
+        result = client.book(req)
+    assert result.failure_reason == FailureReason.USER_ABORTED
+    assert h.failed == [] and h.manual == []
+    assert capsys.readouterr().out == ""
+
+
+def test_screenshot_step_does_not_hold_abort_longer_than_one_second(
+    server: FakeVghtpeServer,
+) -> None:
+    h = Harness(server, init_script=_HIDE_CAPTCHA)  # invisible img: screenshot waits for timeout
+    cfg = _cfg(server, captcha_assist_timeout_seconds=10.0)
+    client = h.make_client(FakeRecognizer("1234"), config=cfg)
+    with _req() as req, client:
+        t0 = time.monotonic()
+        result = client.book(req)
+        elapsed = time.monotonic() - t0
+    assert h.failed == [REASON_NO_IMAGE]
+    assert result.success is True
+    assert elapsed < 4.0  # screenshot wait capped at ~1 s, not 5 s
+
+
+# ---------------------------------------------------------------- review r1: m4 / cli wiring
+
+
+def test_m4_request_never_contains_any_form_of_the_birth_date(
+    server: FakeVghtpeServer, gem: FakeGeminiServer
+) -> None:
+    h = Harness(server)
+    h.on_assisted_extra = lambda stage: h.submit(stage)
+    client = h.make_client(_real(gem))
+    with _req() as req, client:
+        client.book(req)
+    sent = gem.requests[0]
+    blob = (sent.path + json.dumps(sent.headers)).encode() + sent.body
+    for text in ("1990-05-20", "19900520", "1990/05/20", "79/05/20", "790520", "0790520"):
+        assert text.encode() not in blob, text
+
+
+def test_cli_default_path_wires_the_gemini_recognizer_and_the_exact_user_texts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vghtpe_booking import cli
+
+    captured: dict[str, Any] = {}
+
+    class Capture:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(cli, "PlaywrightHitlBookingClient", Capture)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    out: list[str] = []
+    cli._make_default_client(VghtpeConfig(), out.append, None, None)
+    rec = captured["captcha_recognizer"]
+    assert isinstance(rec, GeminiCaptchaRecognizer)
+    rec.start()
+    assert out == [NOTICE_NO_KEY]
+    captured["on_captcha_assisted"]("book", "U")
+    captured["on_captcha_assist_failed"]("辨識逾時")
+    assert out[1:] == [
+        "[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（book）：U",
+        "[驗證碼代填] 無法自動辨識（辨識逾時），請手動輸入。",
+    ]

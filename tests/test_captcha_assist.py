@@ -88,17 +88,12 @@ def test_ac13_request_shape_is_exactly_the_specified_one(srv: FakeGeminiServer) 
         assert banned not in body
 
 
-def test_ac14_key_and_private_data_never_leave_in_url_or_body(srv: FakeGeminiServer) -> None:
-    secrets = ["A123456789", "1990-05-05", "Pass1234", "JSESSIONID-FAKE-777",
-               "http://127.0.0.1:9", "hospital.example"]
+def test_ac14_request_is_structurally_only_image_and_prompt(srv: FakeGeminiServer) -> None:
     rec = _rec(srv)
     rec.recognize(PNG, 5.0)
     req = srv.requests[0]
     assert FAKE_KEY not in req.path
     assert FAKE_KEY.encode() not in req.body
-    blob = (req.path + json.dumps(req.headers)).encode() + req.body
-    for secret in secrets:
-        assert secret.encode() not in blob
     assert "cookie" not in req.headers
     assert set(req.headers) <= {"host", "content-type", "x-goog-api-key", "content-length",
                                 "accept-encoding", "user-agent", "connection", "accept"}
@@ -257,6 +252,15 @@ def test_ac19b_surrounding_whitespace_is_stripped_by_the_format_step(srv: FakeGe
     assert normalize_captcha_text(_rec(srv).recognize(PNG, 5.0)) == "1234"
 
 
+def test_m6_truthy_thought_values_are_skipped_not_only_boolean_true(
+    srv: FakeGeminiServer,
+) -> None:
+    parts = [{"text": "x", "thought": "true"}, {"text": "1234", "thought": False},
+             {"text": "y", "thought": 1}]
+    srv.set(body=json.dumps({"candidates": [{"content": {"parts": parts}}]}).encode())
+    assert _rec(srv).recognize(PNG, 5.0) == "1234"
+
+
 def test_only_the_first_candidate_is_used(srv: FakeGeminiServer) -> None:
     srv.set(body=json.dumps({"candidates": [
         {"content": {"parts": [{"text": "1111"}]}}, {"content": {"parts": [{"text": "2222"}]}}
@@ -398,3 +402,100 @@ def test_ac19_model_rejected(model: str) -> None:
 @pytest.mark.parametrize("model", ["gemini-4-hydrogen", "A.b_c-9"])
 def test_ac19_model_accepted(model: str) -> None:
     assert VghtpeConfig(gemini_model=model).gemini_model == model
+
+
+# ------------------------------------------------------------------ review r1 additions
+
+
+def _drip_body() -> bytes:
+    return ok_body("1234")
+
+
+def _request_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "captcha-gemini-request" and t.is_alive()]
+
+
+def test_ac6s_byte_by_byte_response_times_out_within_budget_and_leaves_no_thread(
+    srv: FakeGeminiServer,
+) -> None:
+    srv.set(body=_drip_body(), drip=0.3)
+    rec = _rec(srv)
+    t0 = time.monotonic()
+    with pytest.raises(CaptchaAssistError) as err:
+        rec.recognize(PNG, 1.5)
+    elapsed = time.monotonic() - t0
+    assert err.value.reason == REASON_TIMEOUT
+    assert elapsed < 1.5 + 0.5
+    deadline = time.monotonic() + 1.0
+    while _request_threads() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _request_threads() == []
+
+
+def test_ac6s_stop_event_also_releases_the_request_thread(srv: FakeGeminiServer) -> None:
+    srv.set(body=_drip_body(), drip=0.3)
+    rec = _rec(srv)
+    stop = threading.Event()
+    threading.Timer(0.5, stop.set).start()
+    with pytest.raises(InterruptedError):
+        rec.recognize(PNG, 10.0, stop)
+    deadline = time.monotonic() + 1.0
+    while _request_threads() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _request_threads() == []
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["abc\ndef", "abc def", "金鑰abc", "abc\x00def", "abc\x7fdef", "ab\u00e9c", "ab\tc"],
+    ids=["newline", "space", "non-ascii", "nul", "del", "latin1", "tab"],
+)
+def test_ac6t_keys_with_control_or_non_visible_characters_are_treated_as_unset(
+    srv: FakeGeminiServer, key: str
+) -> None:
+    notices: list[str] = []
+    rec = _rec(srv, env={"GEMINI_API_KEY": key}, notice=notices.append)
+    rec.start()
+    with pytest.raises(CaptchaAssistError) as err:
+        rec.recognize(PNG, 2.0)
+    assert err.value.reason == REASON_NO_KEY
+    assert srv.count() == 0
+    assert notices == [NOTICE_NO_KEY]
+    shown = repr(err.value) + str(err.value.__context__) + str(err.value.__cause__) + repr(rec)
+    assert key not in shown
+
+
+def test_service_errors_carry_no_chained_exception(srv: FakeGeminiServer) -> None:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    refused = GeminiCaptchaRecognizer(
+        base_url=f"http://127.0.0.1:{port}", env={"GEMINI_API_KEY": FAKE_KEY}
+    )
+    srv.set(status=500, body=b"{}")
+    for rec in (refused, _rec(srv)):
+        with pytest.raises(CaptchaAssistError) as err:
+            rec.recognize(PNG, 2.0)
+        assert err.value.__context__ is None and err.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://127.0.0.1/\x00", "\x00http://localhost/", "http://localhost/\x7f",
+     "http://localhost/a\x01b", "\x1fhttps://example.com/x"],
+)
+def test_m5_base_url_with_control_characters_is_rejected(url: str) -> None:
+    with pytest.raises(ValueError, match="gemini_api_base_url"):
+        VghtpeConfig(gemini_api_base_url=url)
+
+
+def test_m7_user_facing_formats_are_single_sourced() -> None:
+    from vghtpe_booking.captcha_assist import ASSIST_FAILED_FORMAT, ASSISTED_FORMAT
+
+    assert ASSISTED_FORMAT.format(stage="book", url="U") == (
+        "[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（book）：U"
+    )
+    assert ASSIST_FAILED_FORMAT.format(reason="辨識逾時") == (
+        "[驗證碼代填] 無法自動辨識（辨識逾時），請手動輸入。"
+    )

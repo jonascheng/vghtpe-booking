@@ -7,10 +7,12 @@ echoes the image, the recognized text, the API key, or the service's response bo
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import json
 import os
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -31,6 +33,8 @@ REASON_BAD_FORMAT = "辨識結果格式不符"
 REASON_NO_IMAGE = "無法擷取驗證碼圖"
 REASON_FIELD_NOT_EMPTY = "驗證碼欄已有內容"
 
+ASSISTED_FORMAT = "[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（{stage}）：{url}"
+ASSIST_FAILED_FORMAT = "[驗證碼代填] 無法自動辨識（{reason}），請手動輸入。"
 NOTICE_NO_KEY = "[驗證碼代填] 未設定 Gemini 金鑰，驗證碼將手動輸入。"
 
 CAPTCHA_PROMPT = (
@@ -42,6 +46,7 @@ API_KEY_ENV = "GEMINI_API_KEY"
 MAX_RESPONSE_BYTES = 256 * 1024
 
 _CODE_PATTERN = re.compile(r"[A-Za-z0-9]{3,8}")
+_KEY_PATTERN = re.compile(r"[\x21-\x7e]+")
 _POLL_SECONDS = 0.05
 _READ_CHUNK = 16 * 1024
 
@@ -85,9 +90,29 @@ class CaptchaRecognizer(Protocol):
 
 
 class _Outcome:
+    """Result slot plus the handles the calling thread needs to cut a request short."""
+
     def __init__(self) -> None:
         self.text: str | None = None
         self.error: CaptchaAssistError | None = None
+        self.cancelled = threading.Event()
+        self.sock: socket.socket | None = None
+
+    def release_socket(self) -> None:
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    def abort(self) -> None:
+        """Called from the waiting thread: wake the worker's blocked recv so it exits."""
+        self.cancelled.set()
+        sock = self.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
 
 class GeminiCaptchaRecognizer:
@@ -104,7 +129,9 @@ class GeminiCaptchaRecognizer:
         self._base_url = validate_gemini_api_base_url(base_url)
         self._model = validate_gemini_model(model)
         source = os.environ if env is None else env
-        self._api_key = (source.get(API_KEY_ENV) or "").strip()
+        raw_key = (source.get(API_KEY_ENV) or "").strip()
+        # Anything but visible ASCII (control chars, spaces, non-ASCII) counts as "not set".
+        self._api_key = raw_key if _KEY_PATTERN.fullmatch(raw_key) else ""
         self._notice = notice
         self._notified = False
         self._lock = threading.Lock()
@@ -142,7 +169,7 @@ class GeminiCaptchaRecognizer:
 
         def work() -> None:
             try:
-                outcome.text = self._request(png, deadline)
+                outcome.text = self._request(png, deadline, outcome)
             except CaptchaAssistError as exc:
                 outcome.error = exc
             except Exception:
@@ -153,8 +180,10 @@ class GeminiCaptchaRecognizer:
         threading.Thread(target=work, name="captcha-gemini-request", daemon=True).start()
         while not done.wait(timeout=_POLL_SECONDS):
             if stop_event is not None and stop_event.is_set():
+                outcome.abort()
                 raise InterruptedError("操作已由使用者中斷。")
             if time.monotonic() >= deadline:
+                outcome.abort()
                 raise CaptchaAssistError(REASON_TIMEOUT)
         if outcome.error is not None:
             raise outcome.error
@@ -162,7 +191,7 @@ class GeminiCaptchaRecognizer:
 
     # -- HTTP ---------------------------------------------------------------------------
 
-    def _request(self, png: bytes, deadline: float) -> str:
+    def _request(self, png: bytes, deadline: float, outcome: _Outcome) -> str:
         parts = urlsplit(self._base_url)
         host = parts.hostname or ""
         path = f"{parts.path.rstrip('/')}/models/{self._model}:generateContent"
@@ -184,55 +213,69 @@ class GeminiCaptchaRecognizer:
             }
         ).encode("utf-8")
         headers = {"Content-Type": "application/json", "x-goog-api-key": self._api_key}
-        connection: http.client.HTTPConnection
-        remaining = self._remaining(deadline)
+        failure: str | None = None
+        status = 0
+        raw = b""
+        # Failures are re-raised outside the except blocks so no chained exception (which could
+        # carry request details) is attached to the error that leaves this module.
         try:
+            remaining = self._remaining(deadline, outcome)
+            connection: http.client.HTTPConnection
             if parts.scheme.lower() == "https":
                 connection = http.client.HTTPSConnection(host, parts.port, timeout=remaining)
             else:
                 connection = http.client.HTTPConnection(host, parts.port, timeout=remaining)
             try:
+                connection.connect()
+                if connection.sock is not None:
+                    # A dup: http.client may close its own socket object once the response is
+                    # headed for close, but the waiting thread still needs a handle to shut down.
+                    outcome.sock = connection.sock.dup()
+                if outcome.cancelled.is_set():
+                    raise CaptchaAssistError(REASON_TIMEOUT)
                 connection.request("POST", path, body=body, headers=headers)
                 response = connection.getresponse()
                 status = response.status
-                raw = self._read_limited(connection, response, deadline)
+                raw = self._read_limited(outcome, response, deadline)
             finally:
                 connection.close()
-        except CaptchaAssistError:
-            raise
+                outcome.release_socket()
+        except CaptchaAssistError as exc:
+            failure = exc.reason
         except TimeoutError:
-            raise CaptchaAssistError(REASON_TIMEOUT) from None
+            failure = REASON_TIMEOUT
         except Exception:
-            raise CaptchaAssistError(REASON_SERVICE_ERROR) from None
+            failure = REASON_SERVICE_ERROR
+        if outcome.cancelled.is_set():
+            failure = failure or REASON_TIMEOUT
+        if failure is not None:
+            raise CaptchaAssistError(failure)
         if status != 200:
             raise CaptchaAssistError(REASON_SERVICE_ERROR)
-        try:
+        payload: Any = None
+        with contextlib.suppress(ValueError):
             payload = json.loads(raw.decode("utf-8"))
-        except ValueError:
-            raise CaptchaAssistError(REASON_SERVICE_ERROR) from None
         if not isinstance(payload, dict):
             raise CaptchaAssistError(REASON_SERVICE_ERROR)
         return _extract_text(payload)
 
     @staticmethod
-    def _remaining(deadline: float) -> float:
+    def _remaining(deadline: float, outcome: _Outcome) -> float:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or outcome.cancelled.is_set():
             raise CaptchaAssistError(REASON_TIMEOUT)
         return remaining
 
     def _read_limited(
         self,
-        connection: http.client.HTTPConnection,
+        outcome: _Outcome,
         response: http.client.HTTPResponse,
         deadline: float,
     ) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
-            remaining = self._remaining(deadline)
-            if connection.sock is not None:
-                connection.sock.settimeout(remaining)
+            self._remaining(deadline, outcome)
             chunk = response.read(_READ_CHUNK)
             if not chunk:
                 return b"".join(chunks)
@@ -254,7 +297,7 @@ def _extract_text(payload: dict[str, Any]) -> str:
         return ""
     texts: list[str] = []
     for part in parts:
-        if not isinstance(part, dict) or part.get("thought") is True:
+        if not isinstance(part, dict) or part.get("thought"):
             continue
         text = part.get("text")
         if isinstance(text, str):

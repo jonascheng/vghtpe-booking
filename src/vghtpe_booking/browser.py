@@ -12,6 +12,8 @@ from types import TracebackType
 from typing import Any, Protocol, runtime_checkable
 
 from vghtpe_booking.captcha_assist import (
+    ASSIST_FAILED_FORMAT,
+    ASSISTED_FORMAT,
     REASON_FIELD_NOT_EMPTY,
     REASON_NO_IMAGE,
     REASON_SERVICE_ERROR,
@@ -60,6 +62,31 @@ _SLOT_STATUS_TO_FAILURE: dict[ClinicSlotStatus, FailureReason] = {
 
 _ASSIST_FILLED = object()
 _ASSIST_DISCARDED = object()
+
+
+class _AbortEvent(threading.Event):
+    """Event handed to the recognizer; ``is_set`` also notices a closed page.
+
+    The recognizer polls it from the thread that called ``recognize`` (the Playwright thread),
+    so touching the page here is safe. A short ``wait_for_timeout`` lets Playwright deliver the
+    page-closed event; a closed page counts as "abort now" within the recognizer's poll tick.
+    """
+
+    def __init__(self, stop_event: threading.Event, page: Any) -> None:
+        super().__init__()
+        self._stop = stop_event
+        self._page = page
+
+    def is_set(self) -> bool:
+        if self._stop.is_set() or super().is_set():
+            return True
+        try:
+            self._page.wait_for_timeout(1)
+            if self._page.is_closed():
+                self.set()
+        except Exception:
+            self.set()
+        return super().is_set()
 
 
 class _RateLimitedError(RuntimeError):
@@ -147,11 +174,11 @@ def _default_captcha_prompt(stage: str, url: str) -> None:
 
 
 def _default_captcha_assisted_prompt(stage: str, url: str) -> None:
-    print(f"[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出（{stage}）：{url}")
+    print(ASSISTED_FORMAT.format(stage=stage, url=url))
 
 
 def _default_captcha_assist_failed(reason: str) -> None:
-    print(f"[驗證碼代填] 無法自動辨識（{reason}），請手動輸入。")
+    print(ASSIST_FAILED_FORMAT.format(reason=reason))
 
 
 def _default_browser_launcher(config: VghtpeConfig) -> tuple[Callable[[], None], Any]:
@@ -390,22 +417,23 @@ class PlaywrightHitlBookingClient:
         deadline = self._monotonic() + budget
         self._check_aborted()
         try:
-            png = page.locator(sel.captcha_img).first.screenshot(
-                type="png", timeout=min(budget, 5.0) * 1000.0
-            )
+            image = page.locator(sel.captcha_img).first
+            shot_url = page.url
+            shot_src = image.get_attribute("src", timeout=1000.0)
+            png = image.screenshot(type="png", timeout=min(budget, 1.0) * 1000.0)
         except Exception as exc:
             if _is_target_closed_error(exc):
                 raise
             return REASON_NO_IMAGE
         if not isinstance(png, bytes) or not png:
             return REASON_NO_IMAGE
+        abort = _AbortEvent(self._stop_event, page)
         try:
-            raw = recognizer.recognize(
-                png, max(deadline - self._monotonic(), 0.0), self._stop_event
-            )
+            raw = recognizer.recognize(png, max(deadline - self._monotonic(), 0.0), abort)
             code = normalize_captcha_text(raw)
         except InterruptedError:
             recognizer.close()
+            self._check_aborted()  # a closed page is classified like base does
             raise
         except CaptchaAssistError as exc:
             return exc.reason
@@ -413,9 +441,16 @@ class PlaywrightHitlBookingClient:
             return REASON_SERVICE_ERROR
         self._check_aborted()
         try:
-            if 'name="inputCode"' not in self._read_page_content(page):
-                return _ASSIST_DISCARDED
             field = page.locator(sel.input_code).first
+            image_now = page.locator(sel.captcha_img).first
+            same_form = (
+                page.url == shot_url
+                and field.count() > 0
+                and image_now.count() > 0
+                and image_now.get_attribute("src", timeout=1000.0) == shot_src
+            )
+            if not same_form:
+                return _ASSIST_DISCARDED
             if field.input_value() != "":
                 return REASON_FIELD_NOT_EMPTY
             field.fill(code)

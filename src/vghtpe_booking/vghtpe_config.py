@@ -20,7 +20,7 @@ def validate_gemini_api_base_url(url: str) -> str:
     problem = ValueError(
         "gemini_api_base_url 必須是 https:// URL（僅 127.0.0.1／localhost 可用 http://）。"
     )
-    if not isinstance(url, str) or not url or re.search(r"\s", url):
+    if not isinstance(url, str) or not url or re.search(r"[\x00-\x20\x7f]", url):
         raise problem
     parsed = urlparse(url)
     try:

@@ -49,7 +49,7 @@ uv run python -m vghtpe_booking
 
 圖形驗證碼出現時，工具只對驗證碼圖做元素截圖（僅在記憶體，不落盤），連同固定提示詞送 Google Gemini API 辨識，把結果填進驗證碼欄並全選，終端機印出 `[人機協作] 已代填圖形驗證碼，請核對後按 Enter 送出`。請核對後自行在瀏覽器按 Enter 送出；**工具不會自己送出**。
 
-- **前置**：在 repo 根目錄的 `.env` 放一行 `GEMINI_API_KEY=你的金鑰`（`.env` 已被 `.gitignore` 排除；建議 `chmod 600 .env`）。執行時用 `uv run --env-file .env …` 載入（程式只讀環境變數，不讀 `.env`）。不要把金鑰寫在命令列。沒有開關或 CLI 參數；模型預設 `gemini-4-hydrogen`，可在 `VghtpeConfig.gemini_model` 改。
+- **前置**：在 repo 根目錄的 `.env` 放一行 `GEMINI_API_KEY=你的金鑰`（`.env` 已被 `.gitignore` 排除；建議 `chmod 600 .env`）。執行時用 `uv run --env-file .env python -m vghtpe_booking` 載入（程式只讀環境變數，不讀 `.env`）。不要把金鑰寫在命令列。沒有開關或 CLI 參數；模型預設 `gemini-4-hydrogen`，可在 `VghtpeConfig.gemini_model` 改。
 - **隱私**：驗證碼圖會送到 Google Gemini API；只送圖與固定提示詞，不含網址、cookie、階段名或任何個資。**免費層級的內容會被 Google 用於改進產品**，付費層級不會（見 [ADR 0001](docs/adr/0001-captcha-assist-human-submit.md)）。Google 那端的留存本工具管不到。
 - **退回手動**：沒設金鑰（預熱時就會先預告一次）、逾時（預設 10 秒）、服務錯誤、模型回的不是 3 到 8 個英數字元（含模型拒絕作答）、截圖失敗、驗證碼欄已有內容時，會先印 `[驗證碼代填] 無法自動辨識（原因），請手動輸入。`，再回到原本的手動提示，掛號結果不受影響。每張驗證碼至多一個請求，不重試。
 - **不做的事**：不自動送出、不處理 Cloudflare 驗證、被站方退回後不自動重辨（取消階段你選擇重試時才會對新圖再代填一次）。
