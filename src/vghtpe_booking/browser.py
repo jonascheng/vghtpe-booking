@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
+from datetime import date
 from types import TracebackType
 from typing import Any, Protocol, runtime_checkable
 
@@ -245,6 +247,29 @@ def _default_browser_launcher(config: VghtpeConfig) -> tuple[Callable[[], None],
                 closer()
 
     return _cleanup, page
+
+
+def _format_date_variants(visit_date: date) -> tuple[str, ...]:
+    variants = [
+        f"{visit_date.year:04d}-{visit_date.month:02d}-{visit_date.day:02d}",
+        f"{visit_date.year:04d}/{visit_date.month:02d}/{visit_date.day:02d}",
+        f"{visit_date.year:04d}{visit_date.month:02d}{visit_date.day:02d}",
+        f"{visit_date.year:04d}-{visit_date.month}-{visit_date.day}",
+        f"{visit_date.year:04d}/{visit_date.month}/{visit_date.day}",
+    ]
+    roc_year = visit_date.year - 1911
+    if roc_year >= 1:
+        variants.extend(
+            [
+                f"{roc_year:03d}-{visit_date.month:02d}-{visit_date.day:02d}",
+                f"{roc_year:03d}/{visit_date.month:02d}/{visit_date.day:02d}",
+                f"{roc_year}-{visit_date.month:02d}-{visit_date.day:02d}",
+                f"{roc_year}/{visit_date.month:02d}/{visit_date.day:02d}",
+                f"{roc_year}-{visit_date.month}-{visit_date.day}",
+                f"{roc_year}/{visit_date.month}/{visit_date.day}",
+            ]
+        )
+    return tuple(dict.fromkeys(variants))
 
 
 class PlaywrightHitlBookingClient:
@@ -516,11 +541,71 @@ class PlaywrightHitlBookingClient:
                 loc = page.locator(selector)
                 if loc.count() > 0:
                     return loc.first
-        if total_reservations == 1:
+        rows = page.locator("tr")
+        row_count = rows.count()
+        if not token and row_count > 0:
+            date_variants = _format_date_variants(matched.visit_date)
+            doctor = matched.doctor_name.strip()
+            queue_num = matched.queue_number.strip()
+            queue_re = (
+                re.compile(rf"(?<![0-9A-Za-z/-]){re.escape(queue_num)}(?![0-9A-Za-z/-])")
+                if queue_num
+                else None
+            )
+            matching_buttons: list[Any] = []
+            for idx in range(row_count):
+                row_loc = rows.nth(idx)
+                if row_loc.locator("tr").count() > 0:
+                    continue
+                raw_text = row_loc.inner_text() if hasattr(row_loc, "inner_text") else ""
+                row_text = re.sub(r"\s+", " ", raw_text).strip()
+                if "已取消" in row_text:
+                    continue
+                if not any(dv in row_text for dv in date_variants):
+                    continue
+                if doctor and doctor not in row_text:
+                    continue
+                if queue_re is not None and not queue_re.search(row_text):
+                    continue
+                btn = row_loc.locator(self._config.selectors.cancel_action)
+                btn_count = btn.count()
+                if btn_count > 1:
+                    return None
+                if btn_count == 1:
+                    matching_buttons.append(btn.first)
+            if len(matching_buttons) == 1:
+                return matching_buttons[0]
+            return None
+
+        # Only fall back to page-wide cancel_action when no <tr> table rows exist (unit doubles),
+        # preventing accidental clicks on sidebar navigation links like "查詢及取消掛號".
+        if row_count == 0 and total_reservations == 1:
             loc = page.locator(self._config.selectors.cancel_action)
-            if loc.count() > 0:
+            if loc.count() == 1:
                 return loc.first
         return None
+
+    def _click_cancel_and_parse(
+        self,
+        page: Any,
+        cancel_loc: Any,
+        secrets: list[str],
+    ) -> CancelResult:
+        def _accept_dialog(dialog: Any) -> None:
+            dialog.accept()
+
+        self._throttle()
+        self._check_aborted()
+        page.once("dialog", _accept_dialog)
+        try:
+            cancel_loc.click()
+            page.wait_for_load_state("domcontentloaded")
+        finally:
+            if hasattr(page, "remove_listener"):
+                with contextlib.suppress(Exception):
+                    page.remove_listener("dialog", _accept_dialog)
+
+        return parse_cancel_result(self._read_page_content(page), secrets=secrets)
 
     def prewarm(self) -> None:
         """Open home.do and pause for manual Cloudflare completion if challenged."""
@@ -604,7 +689,13 @@ class PlaywrightHitlBookingClient:
                 return 'name="oregForm"' not in html
 
             self._wait_for_captcha_submission("book", page, _book_done)
-            return parse_booking_result(self._read_page_content(page), secrets=secrets)
+            return parse_booking_result(
+                self._read_page_content(page),
+                secrets=secrets,
+                target_visit_date=request.visit_date,
+                target_doctor_name=request.doctor_name,
+                target_session=request.session,
+            )
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 return BookingResult(
@@ -628,10 +719,50 @@ class PlaywrightHitlBookingClient:
         request: BookingRequest,
         booking_result: BookingResult | None = None,
     ) -> CancelResult:
-        """Navigate to qryRes.do, wait for HITL login, and cancel the matched reservation."""
+        """Cancel matched reservation in-place if present, else fall back to qryRes.do."""
         secrets = request.collect_secrets()
         try:
             page = self._ensure_page()
+            target_date = (
+                booking_result.visit_date
+                if booking_result is not None and booking_result.visit_date is not None
+                else request.visit_date
+            )
+            target_doctor = (
+                booking_result.doctor_name
+                if booking_result is not None and booking_result.doctor_name
+                else request.doctor_name
+            )
+            target_session = (
+                booking_result.session
+                if booking_result is not None and booking_result.session is not None
+                else request.session
+            )
+            target_queue = (
+                booking_result.queue_number
+                if booking_result is not None and booking_result.queue_number
+                else None
+            )
+
+            # Prefer in-place cancellation when the current page (e.g. queryResultReturn.do
+            # right after booking) already lists the active target reservation.
+            current_html = self._read_page_content(page)
+            if current_html:
+                in_place_reservations = parse_reservations(current_html)
+                in_place_matched = match_reservation(
+                    in_place_reservations,
+                    target_date,
+                    target_doctor,
+                    target_session,
+                    queue_number=target_queue,
+                )
+                if in_place_matched is not None:
+                    in_place_loc = self._find_cancel_locator(
+                        page, in_place_matched, len(in_place_reservations)
+                    )
+                    if in_place_loc is not None:
+                        return self._click_cancel_and_parse(page, in_place_loc, secrets)
+
             self._goto(self._config.qry_res_url())
             self._wait_through_cloudflare("qry_res", page)
 
@@ -657,23 +788,13 @@ class PlaywrightHitlBookingClient:
                     detail="查無可取消之網路掛號預約紀錄。",
                 )
 
-            target_date = (
-                booking_result.visit_date
-                if booking_result is not None and booking_result.visit_date is not None
-                else request.visit_date
+            matched = match_reservation(
+                reservations,
+                target_date,
+                target_doctor,
+                target_session,
+                queue_number=target_queue,
             )
-            target_doctor = (
-                booking_result.doctor_name
-                if booking_result is not None and booking_result.doctor_name
-                else request.doctor_name
-            )
-            target_session = (
-                booking_result.session
-                if booking_result is not None and booking_result.session is not None
-                else request.session
-            )
-
-            matched = match_reservation(reservations, target_date, target_doctor, target_session)
             if matched is None:
                 return CancelResult(
                     success=False,
@@ -689,21 +810,7 @@ class PlaywrightHitlBookingClient:
                     detail="無法精準定位目標預約之取消按鈕，已中止操作以避免誤刪。",
                 )
 
-            def _accept_dialog(dialog: Any) -> None:
-                dialog.accept()
-
-            self._throttle()
-            self._check_aborted()
-            page.once("dialog", _accept_dialog)
-            try:
-                cancel_loc.click()
-                page.wait_for_load_state("domcontentloaded")
-            finally:
-                if hasattr(page, "remove_listener"):
-                    with contextlib.suppress(Exception):
-                        page.remove_listener("dialog", _accept_dialog)
-
-            return parse_cancel_result(self._read_page_content(page), secrets=secrets)
+            return self._click_cancel_and_parse(page, cancel_loc, secrets)
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 return CancelResult(

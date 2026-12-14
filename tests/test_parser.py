@@ -9,6 +9,7 @@ from vghtpe_booking.parser import (
     has_image_captcha,
     is_cloudflare_challenge,
     match_clinic_slot,
+    match_reservation,
     parse_booking_result,
     parse_cancel_result,
     parse_department_list,
@@ -281,4 +282,340 @@ def test_parse_timetable_supports_page2_and_form_level_parallel_hidden_fields() 
     assert parallel_slots[0].doctor_name == "王醫師"
     assert parallel_slots[0].room_number == "108 診間"
     assert parallel_slots[0].session == SessionPeriod.MORNING
+
+
+def _build_live_query_result_html(*, body_inner: str) -> str:
+    return f"""
+    <!DOCTYPE html>
+    <html lang="zh-Hant">
+    <head><meta charset="utf-8" /><title>臺北榮民總醫院網路掛號</title></head>
+    <body>
+      <table class="layout">
+        <tr>
+          <td class="left-sidebar">
+            <ul>
+              <li><a href="home.do">掛號首頁</a></li>
+              <li><a href="leave.do">醫師請假公告</a></li>
+              <li><a href="qryRes.do">查詢及取消掛號</a></li>
+            </ul>
+          </td>
+          <td class="main-content">
+            {body_inner}
+            <div class="notice-block">
+              <h3>一般門診預約掛號結果及注意事項</h3>
+              <ol>
+                <li>未依規定到診達三次者，將暫停預約掛號權限 28 天。</li>
+                <li>若遇醫師請假或額滿關診，請改掛其他時段。</li>
+              </ol>
+            </div>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+    """
+
+
+def test_parse_booking_result_live_query_result_return_ignores_sidebar_and_cancelled_rows() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="patient-banner">病歷號：****0000 姓名：王**</div>
+        <div class="status-code">代碼：OK00</div>
+        <h3>掛號紀錄查詢結果</h3>
+        <table class="record-table">
+          <thead>
+            <tr>
+              <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+              <th>診間</th><th>醫師</th><th>序號</th><th>位置</th>
+              <th>狀態</th><th>取消/再次掛號</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>2026-12-15</td><td>二</td><td>一般內科</td><td>上午</td>
+              <td>105</td><td>周醫師</td><td>040</td><td>第一門診</td>
+              <td>已取消</td><td><button type="button">再次掛號</button></td>
+            </tr>
+            <tr>
+              <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+              <td>208</td><td>陳醫師</td><td>088</td><td>第一門診</td>
+              <td>已掛號</td><td><button type="button">取消掛號</button></td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+
+    result = parse_booking_result(html)
+    assert result.success is True
+    assert result.failure_reason is None
+    assert result.visit_date == date(2027, 1, 4)
+    assert result.department == "心臟內科"
+    assert result.session == SessionPeriod.AFTERNOON
+    assert result.room_number == "208"
+    assert result.doctor_name == "陳醫師"
+    assert result.queue_number == "088"
+    assert "醫師請假公告" not in result.detail
+    assert "暫停預約掛號權限" not in result.detail
+
+
+def test_parse_booking_result_live_multiple_booked_rows_prefers_target_hints_or_latest() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="status-code">代碼：OK00</div>
+        <h3>掛號紀錄查詢結果</h3>
+        <table>
+          <tr>
+            <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+            <th>診間</th><th>醫師</th><th>序號</th><th>位置</th>
+            <th>狀態</th><th>取消/再次掛號</th>
+          </tr>
+          <tr>
+            <td>2026-12-20</td><td>日</td><td>骨科部</td><td>上午</td>
+            <td>102</td><td>林醫師</td><td>012</td><td>第一門診</td>
+            <td>已掛號</td><td>取消掛號</td>
+          </tr>
+          <tr>
+            <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+            <td>208</td><td>陳醫師</td><td>088</td><td>第一門診</td>
+            <td>已掛號</td><td>取消掛號</td>
+          </tr>
+        </table>
+        """
+    )
+
+    latest = parse_booking_result(html)
+    assert latest.success is True
+    assert latest.visit_date == date(2027, 1, 4)
+    assert latest.doctor_name == "陳醫師"
+    assert latest.queue_number == "088"
+
+    targeted = parse_booking_result(
+        html,
+        target_visit_date=date(2026, 12, 20),
+        target_doctor_name="林醫師",
+        target_session=SessionPeriod.MORNING,
+    )
+    assert targeted.success is True
+    assert targeted.visit_date == date(2026, 12, 20)
+    assert targeted.doctor_name == "林醫師"
+    assert targeted.room_number == "102"
+    assert targeted.queue_number == "012"
+
+    fallback = parse_booking_result(
+        html,
+        target_visit_date=date(2027, 1, 15),
+        target_doctor_name="不存在醫師",
+        target_session=SessionPeriod.EVENING,
+    )
+    assert fallback.success is True
+    assert fallback.visit_date == date(2027, 1, 4)
+    assert fallback.doctor_name == "陳醫師"
+    assert fallback.queue_number == "088"
+
+
+def test_parse_booking_result_live_failure_ignores_sidebar_and_footer_keywords() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="status-code">代碼：E003</div>
+        <p class="msg">此門診名額已額滿，請改掛其他時段。</p>
+        <h3>掛號紀錄查詢結果</h3>
+        <table>
+          <tr>
+            <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+            <th>診間</th><th>醫師</th><th>序號</th><th>位置</th>
+            <th>狀態</th><th>取消/再次掛號</th>
+          </tr>
+          <tr>
+            <td>2026-12-20</td><td>日</td><td>骨科部</td><td>上午</td>
+            <td>102</td><td>林醫師</td><td>012</td><td>第一門診</td>
+            <td>已掛號</td><td>取消掛號</td>
+          </tr>
+        </table>
+        """
+    )
+
+    result = parse_booking_result(html)
+    assert result.success is False
+    assert result.failure_reason == FailureReason.FULL
+
+
+def test_parse_cancel_result_ignores_sidebar_and_footer_boilerplate() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="status-code">代碼：OK00</div>
+        <p>取消掛號成功，您所預約之門診已取消。</p>
+        """
+    )
+    res = parse_cancel_result(html)
+    assert res.success is True
+    assert res.failure_reason is None
+
+
+def test_parse_result_preserves_failure_inside_shared_container_with_sidebar() -> None:
+    shared_ul_html = """
+    <div class="container">
+      <ul>
+        <li><a href="home.do">掛號首頁</a></li>
+        <li><a href="leave.do">醫師請假公告</a></li>
+      </ul>
+      <div><p>此門診名額已額滿，請選擇其他時段。</p></div>
+    </div>
+    """
+    res_book = parse_booking_result(shared_ul_html)
+    assert res_book.success is False
+    assert res_book.failure_reason == FailureReason.FULL
+    assert "額滿" in res_book.detail
+
+    shared_links_html = """
+    <div class="container">
+      <a href="home.do">掛號首頁</a>
+      <a href="leave.do">醫師請假公告</a>
+      <p>驗證碼錯誤，請重新輸入。</p>
+    </div>
+    """
+    res_cancel = parse_cancel_result(shared_links_html)
+    assert res_cancel.success is False
+    assert res_cancel.failure_reason == FailureReason.CAPTCHA_INVALID
+    assert "驗證碼錯誤" in res_cancel.detail
+
+
+def test_parse_booking_result_patient_banner_does_not_mask_unknown_error_code() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="patient-banner">病歷號：****0000 姓名：王**</div>
+        <div class="status-code">代碼：E999</div>
+        <p>系統維護中，請稍後再試。</p>
+        """
+    )
+    res = parse_booking_result(html)
+    assert res.success is False
+    assert res.failure_reason == FailureReason.UNKNOWN_ERROR
+
+    for real_err in ("查無病歷資料。", "病歷資料錯誤，請確認後重試。"):
+        err_html = f"<html><body><p>{real_err}</p></body></html>"
+        err_res = parse_booking_result(err_html)
+        assert err_res.success is False
+        assert err_res.failure_reason == FailureReason.PATIENT_NOT_FOUND
+
+
+def test_parse_cancel_result_rejects_non_ok_error_code_even_with_cancelled_history() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="status-code">代碼：E005</div>
+        <p>目前無法處理您的請求，請稍後再試。</p>
+        <table>
+          <tr><td>2026-12-15</td><td>周醫師</td><td>已取消</td></tr>
+        </table>
+        """
+    )
+    res = parse_cancel_result(html)
+    assert res.success is False
+    assert res.failure_reason == FailureReason.UNKNOWN_ERROR
+
+
+def test_parse_reservations_supports_live_10_column_table_and_filters_cancelled() -> None:
+    html = _build_live_query_result_html(
+        body_inner="""
+        <div class="status-code">代碼：OK00</div>
+        <h3>掛號紀錄查詢結果</h3>
+        <table class="record-table">
+          <thead>
+            <tr>
+              <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+              <th>診間</th><th>醫師</th><th>序號</th><th>位置</th>
+              <th>狀態</th><th>取消/再次掛號</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>2026-12-15</td><td>二</td><td>一般內科</td><td>上午</td>
+              <td>105</td><td>周醫師</td><td>040</td><td>第一門診</td>
+              <td>已取消</td><td><button type="button">再次掛號</button></td>
+            </tr>
+            <tr>
+              <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+              <td>208</td><td>陳醫師</td><td>089</td><td>第一門診</td>
+              <td>已掛號</td><td><button type="button">取消掛號</button></td>
+            </tr>
+          </tbody>
+        </table>
+        """
+    )
+
+    records = parse_reservations(html)
+    assert len(records) == 1
+    assert records[0].visit_date == date(2027, 1, 4)
+    assert records[0].session == SessionPeriod.AFTERNOON
+    assert records[0].department == "心臟內科"
+    assert records[0].doctor_name == "陳醫師"
+    assert records[0].room_number == "208"
+    assert records[0].queue_number == "089"
+    assert records[0].cancel_token == ""
+
+
+def test_parse_reservations_preserves_headerless_6_column_fallback() -> None:
+    html = """
+    <html><body>
+      <table>
+        <tr data-reg-key="2026122004601">
+          <td>2026-12-20</td><td>上午</td><td>心臟內科</td><td>王小明</td><td>105診間</td><td>23</td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    records = parse_reservations(html)
+    assert len(records) == 1
+    assert records[0].visit_date == date(2026, 12, 20)
+    assert records[0].doctor_name == "王小明"
+    assert records[0].queue_number == "23"
+    assert records[0].cancel_token == "2026122004601"
+
+
+def test_match_reservation_uses_optional_queue_number_hint() -> None:
+    from vghtpe_booking.parser import ReservationRecord
+
+    records = [
+        ReservationRecord(
+            visit_date=date(2027, 1, 4),
+            session=SessionPeriod.AFTERNOON,
+            department="心臟內科",
+            doctor_name="陳醫師",
+            room_number="208",
+            queue_number="088",
+        ),
+        ReservationRecord(
+            visit_date=date(2027, 1, 4),
+            session=SessionPeriod.AFTERNOON,
+            department="心臟內科",
+            doctor_name="陳醫師",
+            room_number="208",
+            queue_number="089",
+        ),
+    ]
+
+    without_hint = match_reservation(
+        records, date(2027, 1, 4), "陳醫師", SessionPeriod.AFTERNOON
+    )
+    assert without_hint is not None
+    assert without_hint.queue_number == "088"
+
+    with_hint = match_reservation(
+        records,
+        date(2027, 1, 4),
+        "陳醫師",
+        SessionPeriod.AFTERNOON,
+        queue_number="089",
+    )
+    assert with_hint is not None
+    assert with_hint.queue_number == "089"
+
+    missing_hint = match_reservation(
+        records,
+        date(2027, 1, 4),
+        "陳醫師",
+        SessionPeriod.AFTERNOON,
+        queue_number="099",
+    )
+    assert missing_hint is None
 

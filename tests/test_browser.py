@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from bs4 import BeautifulSoup, Tag
 
 from tests.fake_vghtpe_server import FakeVghtpeServer
 from vghtpe_booking.browser import BookingClient, PlaywrightHitlBookingClient
@@ -18,9 +19,10 @@ from vghtpe_booking.models import (
     PatientCredentials,
     SessionPeriod,
 )
+from vghtpe_booking.parser import ReservationRecord
 from vghtpe_booking.security import SecretRegistry, SecretValue, safe_logging_scope
 from vghtpe_booking.validation import parse_birth_date
-from vghtpe_booking.vghtpe_config import VghtpeConfig
+from vghtpe_booking.vghtpe_config import VghtpeConfig, VghtpeSelectors
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -50,11 +52,21 @@ class _FakeResponse:
 
 
 class _FakeLocator:
-    def __init__(self, page: _FakePage, selector: str) -> None:
+    def __init__(
+        self,
+        page: _FakePage,
+        selector: str,
+        nodes: list[Tag] | None = None,
+        click_label: str | None = None,
+    ) -> None:
         self._page = page
         self._selector = selector
+        self._nodes = nodes
+        self._click_label = click_label
 
     def count(self) -> int:
+        if self._nodes is not None:
+            return len(self._nodes)
         return self._page.selector_counts.get(self._selector, 0)
 
     def is_visible(self) -> bool:
@@ -62,7 +74,45 @@ class _FakeLocator:
 
     @property
     def first(self) -> _FakeLocator:
+        if self._nodes is not None and self._nodes:
+            first_node = self._nodes[0]
+            label = self._click_label or f"row_btn:{first_node.get_text(' ', strip=True)}"
+            return _FakeLocator(self._page, self._selector, [first_node], click_label=label)
         return self
+
+    def nth(self, index: int) -> _FakeLocator:
+        assert self._nodes is not None
+        return _FakeLocator(self._page, f"{self._selector}[{index}]", [self._nodes[index]])
+
+    def inner_text(self) -> str:
+        if self._nodes:
+            return self._nodes[0].get_text(" ", strip=True)
+        return ""
+
+    def locator(self, sub_selector: str) -> _FakeLocator:
+        if not self._nodes:
+            return _FakeLocator(self._page, sub_selector, [])
+        root = self._nodes[0]
+        if sub_selector == "tr":
+            return _FakeLocator(self._page, sub_selector, list(root.find_all("tr")))
+        matched: list[Tag] = []
+        if "取消" in sub_selector:
+            for el in root.find_all(["button", "input", "a"]):
+                text = el.get_text(" ", strip=True)
+                val = str(el.get("value", ""))
+                if (
+                    el.has_attr("data-cancel-token")
+                    or (el.name in {"button", "a"} and "取消" in text)
+                    or (el.name == "input" and "取消" in val)
+                ):
+                    matched.append(el)
+        row_summary = root.get_text(" ", strip=True)
+        return _FakeLocator(
+            self._page,
+            sub_selector,
+            matched,
+            click_label=f"row_cancel:{row_summary}",
+        )
 
     def fill(self, value: str) -> None:
         self._page.filled[self._selector] = value
@@ -71,9 +121,10 @@ class _FakeLocator:
         self._page.checked.append(self._selector)
 
     def click(self) -> None:
-        self._page.clicked.append(self._selector)
+        target = self._click_label or self._selector
+        self._page.clicked.append(target)
         if self._page.on_click is not None:
-            self._page.on_click(self._selector)
+            self._page.on_click(target)
 
 
 class _FakePage:
@@ -126,6 +177,18 @@ class _FakePage:
             self.selector_counts['form[name="oregForm"]'] = 1
         if 'data-cancel-token="2026122004601"' in self._content:
             self.selector_counts['button[data-cancel-token="2026122004601"]'] = 1
+        soup = BeautifulSoup(self._content, "html.parser")
+        cancel_count = sum(
+            1
+            for el in soup.find_all(["button", "input", "a"])
+            if (
+                el.has_attr("data-cancel-token")
+                or (el.name in {"button", "a"} and "取消" in el.get_text(" ", strip=True))
+                or (el.name == "input" and "取消" in str(el.get("value", "")))
+            )
+        )
+        if cancel_count > 0:
+            self.selector_counts[VghtpeSelectors().cancel_action] = cancel_count
 
     def set_page_state(self, url: str, title: str, html: str) -> None:
         self.url = url
@@ -140,6 +203,9 @@ class _FakePage:
         return self._title
 
     def locator(self, selector: str) -> _FakeLocator:
+        if selector == "tr":
+            soup = BeautifulSoup(self._content, "html.parser")
+            return _FakeLocator(self, selector, list(soup.find_all("tr")))
         return _FakeLocator(self, selector)
 
     def once(self, event: str, handler: Any) -> None:
@@ -827,3 +893,316 @@ def test_default_browser_launcher_cleans_up_on_new_page_failure(
         _default_browser_launcher(VghtpeConfig(headless=True))
 
     assert closed_events == ["context.close", "browser.close", "pw.stop"]
+
+
+def test_fake_page_book_passes_target_hints_for_live_query_result_table() -> None:
+    sect_html = (FIXTURES_DIR / "sect_list_return.html").read_text(encoding="utf-8")
+    p1_html = (FIXTURES_DIR / "opd_timetable_page1.html").read_text(encoding="utf-8")
+    p2_html = (FIXTURES_DIR / "opd_timetable_page2.html").read_text(encoding="utf-8")
+    live_result_html = """
+    <html><body>
+      <nav><a href="home.do">掛號首頁</a><a href="leave.do">醫師請假公告</a></nav>
+      <div>病歷號：****0000 姓名：王**</div>
+      <div>代碼：OK00</div>
+      <h3>掛號紀錄查詢結果</h3>
+      <table>
+        <tr>
+          <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+          <th>診間</th><th>醫師</th><th>序號</th><th>位置</th><th>狀態</th><th>操作</th>
+        </tr>
+        <tr>
+          <td>2027-01-03</td><td>日</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>王小明</td><td>088</td><td>第二門診</td><td>已掛號</td><td>取消</td>
+        </tr>
+        <tr>
+          <td>2027-01-10</td><td>日</td><td>骨科部</td><td>上午</td>
+          <td>101</td><td>陳醫師</td><td>099</td><td>第一門診</td><td>已掛號</td><td>取消</td>
+        </tr>
+      </table>
+      <div>一般門診預約掛號結果及注意事項：未到診三次將暫停預約掛號權限。</div>
+    </body></html>
+    """
+    cfg = VghtpeConfig(
+        base_url="http://127.0.0.1:9999/reg",
+        headless=True,
+        allow_live_hospital=False,
+    )
+    routes = {
+        cfg.home_url(): [(200, "Home", "<html><body>OK</body></html>")],
+        cfg.sect_list_url(): [(200, "Sect", sect_html)],
+        cfg.opd_timetable_url("046-146-246", page=1): [(200, "P1", p1_html)],
+        cfg.opd_timetable_url("046-146-246", page=2): [(200, "P2", p2_html)],
+    }
+    page = _FakePage(routes)
+
+    def on_captcha(_stage: str, _url: str) -> None:
+        page.set_page_state(
+            f"{cfg.normalized_base_url}/queryResultReturn.do",
+            "結果",
+            live_result_html,
+        )
+
+    req = _make_request(
+        visit_date=date(2027, 1, 3),
+        doctor_name="王小明",
+        session=SessionPeriod.AFTERNOON,
+    )
+    with (
+        req,
+        PlaywrightHitlBookingClient(
+            config=cfg,
+            on_captcha_required=on_captcha,
+            sleep_fn=lambda _: None,
+            browser_launcher=lambda _c: (lambda: None, page),
+        ) as client,
+    ):
+        result = client.book(req)
+
+    assert result.success is True
+    assert result.visit_date == date(2027, 1, 3)
+    assert result.doctor_name == "王小明"
+    assert result.queue_number == "088"
+    assert result.room_number == "208"
+
+
+def test_fake_page_cancel_in_place_on_live_query_result_without_qry_res() -> None:
+    live_result_html = """
+    <html><body>
+      <div>病歷號：****0000 姓名：王**</div>
+      <div>代碼：OK00</div>
+      <h3>掛號紀錄查詢結果</h3>
+      <table class="record-table">
+        <tr>
+          <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+          <th>診間</th><th>醫師</th><th>序號</th><th>位置</th><th>狀態</th><th>取消/再次掛號</th>
+        </tr>
+        <tr>
+          <td>2026-12-15</td><td>二</td><td>一般內科</td><td>上午</td>
+          <td>105</td><td>周醫師</td><td>040</td><td>第一門診</td>
+          <td>已取消</td><td><button type="button">再次掛號</button></td>
+        </tr>
+        <tr>
+          <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>陳醫師</td><td>089</td><td>第一門診</td>
+          <td>已掛號</td><td><button type="button">取消掛號</button></td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    cfg = VghtpeConfig(
+        base_url="http://127.0.0.1:9999/reg",
+        headless=True,
+        allow_live_hospital=False,
+    )
+    page = _FakePage({})
+    page.set_page_state(f"{cfg.normalized_base_url}/queryResultReturn.do", "結果", live_result_html)
+
+    visited_urls: list[str] = []
+    page.on_goto = lambda url, _p: visited_urls.append(url)
+
+    def on_click(target: str) -> None:
+        assert "089" in target
+        assert "陳醫師" in target
+        assert "已取消" not in target
+        page.set_page_state(
+            f"{cfg.normalized_base_url}/queryResultReturn.do",
+            "取消成功",
+            "<html><body><div>代碼：OK00</div><p>取消掛號成功。</p></body></html>",
+        )
+
+    page.on_click = on_click
+    req = _make_request(
+        visit_date=date(2027, 1, 4),
+        doctor_name="陳醫師",
+        session=SessionPeriod.AFTERNOON,
+    )
+    booking_res = BookingResult(
+        success=True,
+        queue_number="089",
+        room_number="208",
+        visit_date=date(2027, 1, 4),
+        session=SessionPeriod.AFTERNOON,
+        doctor_name="陳醫師",
+        department="心臟內科",
+    )
+
+    with (
+        req,
+        PlaywrightHitlBookingClient(
+            config=cfg,
+            sleep_fn=lambda _: None,
+            browser_launcher=lambda _c: (lambda: None, page),
+        ) as client,
+    ):
+        cancel_res = client.cancel(req, booking_res)
+
+    assert cancel_res.success is True
+    assert visited_urls == []
+    assert 'input[name="pid"]' not in page.filled
+    assert len(page.clicked) == 1
+
+
+def test_fake_page_cancel_falls_back_to_qry_res_when_current_page_not_result_table() -> None:
+    success_html = (FIXTURES_DIR / "booking_success.html").read_text(encoding="utf-8")
+    qry_login = (FIXTURES_DIR / "qry_res_login.html").read_text(encoding="utf-8")
+    qry_list = (FIXTURES_DIR / "qry_res_list.html").read_text(encoding="utf-8")
+    cancel_ok = (FIXTURES_DIR / "cancel_success.html").read_text(encoding="utf-8")
+    cfg = VghtpeConfig(
+        base_url="http://127.0.0.1:9999/reg",
+        headless=True,
+        allow_live_hospital=False,
+    )
+    routes = {
+        cfg.qry_res_url(): [(200, "查詢", qry_login)],
+    }
+    page = _FakePage(routes)
+    page.set_page_state(cfg.reg_result_url(), "掛號成功", success_html)
+
+    visited_urls: list[str] = []
+    page.on_goto = lambda url, _p: visited_urls.append(url)
+    page.on_click = lambda _sel: page.set_page_state(cfg.qry_res_url(), "取消成功", cancel_ok)
+
+    req = _make_request(
+        visit_date=date(2026, 12, 20),
+        doctor_name="王小明",
+        session=SessionPeriod.MORNING,
+    )
+    with (
+        req,
+        PlaywrightHitlBookingClient(
+            config=cfg,
+            on_captcha_required=lambda _s, _u: page.set_page_state(
+                cfg.qry_res_url(), "預約紀錄", qry_list
+            ),
+            sleep_fn=lambda _: None,
+            browser_launcher=lambda _c: (lambda: None, page),
+        ) as client,
+    ):
+        cancel_res = client.cancel(req)
+
+    assert cancel_res.success is True
+    assert visited_urls == [cfg.qry_res_url()]
+    assert page.filled['input[name="pid"]'] == "A123456789"
+
+
+def test_fake_page_find_cancel_locator_returns_none_when_active_rows_ambiguous() -> None:
+    ambiguous_html = """
+    <html><body>
+      <table>
+        <tr>
+          <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+          <th>診間</th><th>醫師</th><th>序號</th><th>位置</th><th>狀態</th><th>取消/再次掛號</th>
+        </tr>
+        <tr>
+          <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>陳醫師</td><td>089</td><td>第一門診</td>
+          <td>已掛號</td><td><button type="button">取消掛號</button></td>
+        </tr>
+        <tr>
+          <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>陳醫師</td><td>089</td><td>第一門診</td>
+          <td>已掛號</td><td><button type="button">取消掛號</button></td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    cfg = VghtpeConfig(
+        base_url="http://127.0.0.1:9999/reg",
+        headless=True,
+        allow_live_hospital=False,
+    )
+    page = _FakePage({})
+    page.set_page_state(f"{cfg.normalized_base_url}/queryResultReturn.do", "結果", ambiguous_html)
+    matched = ReservationRecord(
+        visit_date=date(2027, 1, 4),
+        session=SessionPeriod.AFTERNOON,
+        department="心臟內科",
+        doctor_name="陳醫師",
+        room_number="208",
+        queue_number="089",
+    )
+    client = PlaywrightHitlBookingClient(config=cfg, sleep_fn=lambda _: None)
+    assert client._find_cancel_locator(page, matched, total_reservations=2) is None
+    # Even if a global cancel_action exists and total_reservations == 1, ambiguous rows must
+    # return None rather than guessing the first button.
+    page.selector_counts[cfg.selectors.cancel_action] = 2
+    assert client._find_cancel_locator(page, matched, total_reservations=1) is None
+
+
+def test_find_cancel_locator_ignores_sidebar_cancel_link_when_single_row_has_no_button() -> None:
+    html = """
+    <html><body>
+      <nav>
+        <a href="home.do">掛號首頁</a>
+        <a href="qryRes.do">查詢及取消掛號</a>
+      </nav>
+      <table>
+        <tr>
+          <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+          <th>診間</th><th>醫師</th><th>序號</th><th>位置</th><th>狀態</th><th>取消/再次掛號</th>
+        </tr>
+        <tr>
+          <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>陳醫師</td><td>089</td><td>第一門診</td>
+          <td>已掛號</td><td>已逾取消期限</td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    cfg = VghtpeConfig(
+        base_url="http://127.0.0.1:9999/reg",
+        headless=True,
+        allow_live_hospital=False,
+    )
+    page = _FakePage({})
+    page.set_page_state(f"{cfg.normalized_base_url}/queryResultReturn.do", "結果", html)
+    matched = ReservationRecord(
+        visit_date=date(2027, 1, 4),
+        session=SessionPeriod.AFTERNOON,
+        department="心臟內科",
+        doctor_name="陳醫師",
+        room_number="208",
+        queue_number="089",
+    )
+    client = PlaywrightHitlBookingClient(config=cfg, sleep_fn=lambda _: None)
+    assert client._find_cancel_locator(page, matched, total_reservations=1) is None
+
+    # Verify cancel() falls back to qryRes.do rather than clicking the sidebar link
+    qry_login = (FIXTURES_DIR / "qry_res_login.html").read_text(encoding="utf-8")
+    qry_list = (FIXTURES_DIR / "qry_res_list.html").read_text(encoding="utf-8")
+    cancel_ok = (FIXTURES_DIR / "cancel_success.html").read_text(encoding="utf-8")
+    page2 = _FakePage({cfg.qry_res_url(): [(200, "查詢", qry_login)]})
+    page2.set_page_state(f"{cfg.normalized_base_url}/queryResultReturn.do", "結果", html)
+    visited_urls: list[str] = []
+    page2.on_goto = lambda url, _p: visited_urls.append(url)
+    page2.on_click = lambda _sel: page2.set_page_state(cfg.qry_res_url(), "取消成功", cancel_ok)
+
+    req = _make_request(
+        visit_date=date(2026, 12, 20),
+        doctor_name="王小明",
+        session=SessionPeriod.MORNING,
+    )
+    with (
+        req,
+        PlaywrightHitlBookingClient(
+            config=cfg,
+            on_captcha_required=lambda _s, _u: page2.set_page_state(
+                cfg.qry_res_url(), "預約紀錄", qry_list
+            ),
+            sleep_fn=lambda _: None,
+            browser_launcher=lambda _c: (lambda: None, page2),
+        ) as client2,
+    ):
+        res = client2.cancel(
+            req,
+            BookingResult(
+                success=True,
+                visit_date=date(2027, 1, 4),
+                doctor_name="陳醫師",
+                session=SessionPeriod.AFTERNOON,
+                queue_number="089",
+            ),
+        )
+    assert visited_urls == [cfg.qry_res_url()]
+    assert res.success is False
+    assert "查無符合" in res.detail
