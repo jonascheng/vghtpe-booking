@@ -9,6 +9,30 @@ from vghtpe_booking.models import SessionPeriod
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
+_APP_ENV_VARS = (
+    "VGHTPE_NATIONAL_ID",
+    "VGHTPE_BIRTH_DATE",
+    "VGHTPE_DEPARTMENT",
+    "VGHTPE_VISIT_DATE",
+    "VGHTPE_DOCTOR_NAME",
+    "VGHTPE_SESSION",
+    "VGHTPE_WEB_PASSWORD",
+    "VGHTPE_PREWARM_SECONDS",
+    "VGHTPE_BROWSER_CHANNEL",
+    "VGHTPE_BASE_URL",
+    "VGHTPE_OPEN_RETRY_ATTEMPTS",
+    "VGHTPE_OPEN_RETRY_INTERVAL",
+    "GEMINI_MODEL",
+    "GEMINI_API_KEY",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    for var in _APP_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
 
 def test_prompt_booking_request_retries_invalid_inputs_and_never_echoes_secrets() -> None:
     inputs = iter(

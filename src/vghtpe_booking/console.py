@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from vghtpe_booking.models import BookingResult, CancelResult
+from vghtpe_booking.models import BookingRequest, BookingResult, CancelResult
 from vghtpe_booking.scheduler import SchedulePlan, ScheduleStatus
 
 InputFn = Callable[[str], str]
@@ -36,6 +36,29 @@ def format_schedule_plan(plan: SchedulePlan) -> str:
 def notify_schedule_plan(plan: SchedulePlan, output_fn: OutputFn = print) -> None:
     """Print schedule plan summary to console."""
     output_fn(format_schedule_plan(plan))
+
+
+def format_booking_summary(request: BookingRequest) -> str:
+    """Format a masked booking configuration summary without revealing sensitive fields."""
+    pwd_status = (
+        "已設定（***）" if request.credentials.web_password is not None else "未設定（無密碼）"
+    )
+    lines = [
+        "=== 掛號設定摘要 ===",
+        "身分證／居留證號：***",
+        "出生年月日：***",
+        f"網路掛號密碼：{pwd_status}",
+        f"掛號科別：{request.department}",
+        f"複診日期：{request.visit_date.isoformat()}",
+        f"看診醫師：{request.doctor_name}",
+        f"看診午別：{request.session.label_zh}",
+    ]
+    return "\n".join(lines)
+
+
+def notify_booking_summary(request: BookingRequest, output_fn: OutputFn = print) -> None:
+    """Emit masked booking summary to console without pausing."""
+    output_fn(format_booking_summary(request))
 
 
 def format_booking_result(result: BookingResult) -> str:

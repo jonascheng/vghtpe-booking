@@ -1,6 +1,6 @@
 # ADR 0001：圖形驗證碼採「辨識代填＋人工送出」
 
-- 狀態：已採納（2026-12-10 改版：辨識服務由 `agy acp` 改為 Gemini API；Jonas 於案卷 20261209-captcha-assist 閘門 1 核准）
+- 狀態：已採納（2026-12-10 改版：辨識服務由 `agy acp` 改為 Gemini API；Jonas 於案卷 20261209-captcha-assist 閘門 1 核准；2026-12-11 修訂註記：案卷 20261211-env-config 改由 CLI 自動載入 `./.env` 與支援 `GEMINI_MODEL`）
 - 術語見 [GLOSSARY.md](../../GLOSSARY.md)。
 
 ## 背景
@@ -46,7 +46,7 @@ TrueCaptcha 是專門的驗證碼求解服務；營運者與圖片留存政策�
 
 ## 後果
 
-- 使用者前置：在 repo 根目錄的 `.env` 放 `GEMINI_API_KEY`（金鑰由使用者保管，程式只讀環境變數、不讀 `.env`），以 `uv run --env-file .env …` 載入。沒設金鑰時自動退回手動。
+- 使用者前置：在工作目錄 `.env` 放 `GEMINI_API_KEY`（金鑰由使用者保管，建議 `chmod 600 .env`）。（2026-12-11 修訂：CLI 已於啟動時自動載入 `./.env` 並支援 `--env-file`／`--no-env` 與 `GEMINI_MODEL`，優先序為 `CLI > os.environ > .env > 預設值`，無須再手動加 `uv run --env-file .env`；`uv run --env-file` 仍可作為 `os.environ` 覆蓋層使用。）沒設金鑰時自動退回手動。
 - 資料去向：驗證碼圖與固定提示詞會送到 Google Gemini API。免費層級的內容會被 Google 用於改進產品，付費層級不會（出處：`ai.google.dev/gemini-api/docs/pricing`「Used to improve our products」列，2026-12-10 經 Context7 查得）。使用者的金鑰屬哪個層級，本案不知道。Google 那端對圖片的留存不屬本工具管轄。
 - 辨識失敗、逾時、服務錯誤、結果格式不符時，自動退回手動流程，至多多等 10 秒；每張驗證碼至多一個請求，不重試。
 - 對真實驗證碼（有扭曲與雜訊）的辨識正確率未驗；代填錯字時由使用者核對攔下。

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+import stat
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 MIN_SAFE_REQUEST_INTERVAL_SECONDS = 1.2
@@ -13,6 +16,88 @@ DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _GEMINI_MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
+_ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DOUBLE_QUOTE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+
+
+class EnvConfigError(ValueError):
+    """Raised when .env parsing or environment configuration fails without leaking secrets."""
+
+
+def _parse_quoted_env_value(raw: str, quote_char: str, line_no: int, key: str) -> str:
+    chars: list[str] = []
+    idx = 1
+    length = len(raw)
+    while idx < length:
+        ch = raw[idx]
+        if quote_char == '"' and ch == "\\" and idx + 1 < length:
+            nxt = raw[idx + 1]
+            chars.append(_DOUBLE_QUOTE_ESCAPES.get(nxt, f"\\{nxt}"))
+            idx += 2
+            continue
+        if ch == quote_char:
+            trailing = raw[idx + 1 :].strip()
+            if trailing and not trailing.startswith("#"):
+                raise EnvConfigError(f".env 第 {line_no} 行（{key}）引號後有多餘字元。")
+            return "".join(chars)
+        chars.append(ch)
+        idx += 1
+    raise EnvConfigError(f".env 第 {line_no} 行（{key}）引號未閉合。")
+
+
+def _parse_unquoted_env_value(raw: str) -> str:
+    # Strip inline `# comment` only when preceded by whitespace (standard dotenv rule).
+    for idx, ch in enumerate(raw):
+        if ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].strip()
+    return raw.strip()
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    """Parse lightweight single-line .env syntax without external runtime dependencies."""
+    values: dict[str, str] = {}
+    cleaned_text = text.lstrip("\ufeff")
+    for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export") and (len(stripped) == 6 or stripped[6].isspace()):
+            stripped = stripped[6:].lstrip()
+        if "=" not in stripped:
+            raise EnvConfigError(f".env 第 {line_no} 行格式錯誤（缺少 '='）。")
+        key_part, val_part = stripped.split("=", 1)
+        key = key_part.strip()
+        if not _ENV_KEY_PATTERN.fullmatch(key):
+            raise EnvConfigError(f".env 第 {line_no} 行變數名稱不合法。")
+
+        val_stripped = val_part.lstrip()
+        if val_stripped.startswith(("'", '"')):
+            values[key] = _parse_quoted_env_value(val_stripped, val_stripped[0], line_no, key)
+        else:
+            values[key] = _parse_unquoted_env_value(val_stripped)
+    return values
+
+
+def load_dotenv_file(path: Path) -> tuple[dict[str, str], str | None]:
+    """Read a .env file and return (parsed_values, optional_permission_warning)."""
+    try:
+        file_stat = path.stat()
+    except OSError as exc:
+        raise EnvConfigError(f"無法讀取設定檔 {path}：{exc}") from exc
+
+    warning: str | None = None
+    if os.name == "posix" and (stat.S_IMODE(file_stat.st_mode) & 0o077) != 0:
+        warning = (
+            f"[安全警告] 設定檔 {path} 權限過寬（同群組或其他使用者可讀取），"
+            f"建議執行：chmod 600 {path}"
+        )
+
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise EnvConfigError(f"無法讀取設定檔 {path}（請確認檔案可讀且為 UTF-8 編碼）。") from exc
+
+    return parse_dotenv(content), warning
 
 
 def validate_gemini_api_base_url(url: str) -> str:
