@@ -21,6 +21,7 @@ from vghtpe_booking.console import (
     notify_wait_tick,
     prompt_cancel_confirmation,
     prompt_cancel_retry,
+    tty_interrupt_watcher,
 )
 from vghtpe_booking.models import (
     BookingRequest,
@@ -279,45 +280,50 @@ class BookingOrchestrator:
                     detail=plan.error_message or plan.status.value,
                 )
 
-            try:
-                wait_outcome = self._wait_and_prewarm(plan, secrets)
-            except _PrewarmHaltedError as halted:
-                if halted.outcome.status == OrchestratorStatus.PREWARM_FAILED:
-                    notify_prewarm_failure(halted.outcome.detail, output_fn=self._output_fn)
-                else:
-                    self._output_fn(f"[已中斷] {halted.outcome.detail}")
-                return halted.outcome
-            except ScheduleError as exc:
-                msg = mask_sensitive_text(str(exc), secrets)
-                err_res = BookingResult(
-                    success=False,
-                    failure_reason=FailureReason.PAST_CUTOFF,
-                    detail=msg,
-                )
-                notify_booking_result(err_res, output_fn=self._output_fn)
-                return OrchestratorOutcome(
-                    status=OrchestratorStatus.BOOKING_FAILED,
-                    exit_code=1,
-                    booking_result=err_res,
-                    detail=msg,
-                )
+            watcher_stop = self._stop_event if self._stop_event is not None else threading.Event()
+            with tty_interrupt_watcher(
+                watcher_stop,
+                enabled=self._input_fn is input and self._stop_event is not None,
+            ):
+                try:
+                    wait_outcome = self._wait_and_prewarm(plan, secrets)
+                except _PrewarmHaltedError as halted:
+                    if halted.outcome.status == OrchestratorStatus.PREWARM_FAILED:
+                        notify_prewarm_failure(halted.outcome.detail, output_fn=self._output_fn)
+                    else:
+                        self._output_fn(f"[已中斷] {halted.outcome.detail}")
+                    return halted.outcome
+                except ScheduleError as exc:
+                    msg = mask_sensitive_text(str(exc), secrets)
+                    err_res = BookingResult(
+                        success=False,
+                        failure_reason=FailureReason.PAST_CUTOFF,
+                        detail=msg,
+                    )
+                    notify_booking_result(err_res, output_fn=self._output_fn)
+                    return OrchestratorOutcome(
+                        status=OrchestratorStatus.BOOKING_FAILED,
+                        exit_code=1,
+                        booking_result=err_res,
+                        detail=msg,
+                    )
 
-            if wait_outcome == WaitOutcome.CANCELLED:
-                self._output_fn("已中斷排程等待。")
-                return OrchestratorOutcome(
-                    status=OrchestratorStatus.ABORTED,
-                    exit_code=130,
-                    detail="已中斷排程等待。",
-                )
+                if wait_outcome == WaitOutcome.CANCELLED:
+                    self._output_fn("已中斷排程等待。")
+                    return OrchestratorOutcome(
+                        status=OrchestratorStatus.ABORTED,
+                        exit_code=130,
+                        detail="已中斷排程等待。",
+                    )
 
-            booking_result = self._book_with_retry(request)
-            if booking_result is None:
-                self._output_fn("已中斷掛號流程。")
-                return OrchestratorOutcome(
-                    status=OrchestratorStatus.ABORTED,
-                    exit_code=130,
-                    detail="已中斷掛號流程。",
-                )
+                booking_result = self._book_with_retry(request)
+                if booking_result is None:
+                    self._output_fn("已中斷掛號流程。")
+                    return OrchestratorOutcome(
+                        status=OrchestratorStatus.ABORTED,
+                        exit_code=130,
+                        detail="已中斷掛號流程。",
+                    )
 
             notify_booking_result(booking_result, output_fn=self._output_fn)
             if not booking_result.success:

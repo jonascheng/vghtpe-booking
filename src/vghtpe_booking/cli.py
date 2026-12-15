@@ -7,11 +7,13 @@ import contextlib
 import getpass
 import math
 import os
+import signal
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from vghtpe_booking.browser import BookingClient, PlaywrightHitlBookingClient
 from vghtpe_booking.captcha_assist import (
@@ -541,6 +543,34 @@ def _make_default_client(
     )
 
 
+@contextlib.contextmanager
+def _install_signal_handlers(stop_event: threading.Event) -> Iterator[None]:
+    """Install SIGINT/SIGTERM handlers on main thread to set stop_event promptly."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+
+    def _on_sigint(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+        raise KeyboardInterrupt()
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    if prev_sigterm is not None:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def main(
     argv: Sequence[str] | None = None,
     input_fn: InputFn = input,
@@ -563,9 +593,13 @@ def main(
     if settings is None:
         return 2
 
+    effective_stop_event = stop_event if stop_event is not None else threading.Event()
     registry = SecretRegistry()
     try:
-        with safe_logging_scope(registry) as logger:
+        with (
+            safe_logging_scope(registry) as logger,
+            _install_signal_handlers(effective_stop_event),
+        ):
             output_fn(
                 "臺北榮總自動排程掛號 CLI（記憶體敏感資料結束即清除；"
                 "本機 .env 設定檔由使用者自行保管）"
@@ -593,7 +627,7 @@ def main(
                 scheduler = BookingScheduler(
                     clock=clock,
                     sleep_fn=sleep_fn,
-                    stop_event=stop_event,
+                    stop_event=effective_stop_event,
                 )
 
                 if args.dry_run:
@@ -619,7 +653,7 @@ def main(
                     client = _make_default_client(
                         settings.config,
                         output_fn,
-                        stop_event,
+                        effective_stop_event,
                         sleep_fn,
                         env=effective_env,
                     )
@@ -634,7 +668,7 @@ def main(
                         open_retry_attempts=settings.open_retry_attempts,
                         open_retry_interval_seconds=settings.open_retry_interval,
                         sleep_fn=sleep_fn,
-                        stop_event=stop_event,
+                        stop_event=effective_stop_event,
                     )
                     outcome = orchestrator.run(request)
                 logger.info("Orchestrator completed with status=%s", outcome.status.value)

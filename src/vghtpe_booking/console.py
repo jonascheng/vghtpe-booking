@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import contextlib
+import os
+import re
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
 
 from vghtpe_booking.models import BookingRequest, BookingResult, CancelResult
 from vghtpe_booking.scheduler import SchedulePlan, ScheduleStatus
@@ -13,6 +20,9 @@ OutputFn = Callable[[str], None]
 
 _CANCEL_KEYWORDS = frozenset({"取消", "cancel", "y", "yes"})
 _CANCEL_RETRY_KEYWORDS = frozenset({"重試", "retry", "取消", "cancel", "y", "yes"})
+_KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+)(?::\d*)?(?::(\d+))?;(\d+)(?::\d+)?u")
+_INTERRUPT_KEY_CODES = frozenset({67, 99, 12559})
+_INTERRUPT_BASE_KEYS = frozenset({67, 99})
 
 
 def format_schedule_plan(plan: SchedulePlan) -> str:
@@ -124,9 +134,24 @@ def prompt_cancel_retry(
     return False
 
 
+def format_duration_zh(remaining_seconds: float) -> str:
+    """Format remaining seconds into human-readable Chinese duration text."""
+    total = max(0, int(remaining_seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if days > 0:
+        return f"{days} 天 {hours} 小時 {minutes} 分 {seconds} 秒"
+    if hours > 0:
+        return f"{hours} 小時 {minutes} 分 {seconds} 秒"
+    if minutes > 0:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
+
+
 def notify_wait_tick(remaining_seconds: float, output_fn: OutputFn = print) -> None:
     """Emit countdown notice during waiting window."""
-    output_fn(f"[排程倒數] 距離開放掛號尚餘 {int(remaining_seconds)} 秒...")
+    output_fn(f"[排程倒數] 距離開放掛號尚餘 {format_duration_zh(remaining_seconds)}...")
 
 
 def notify_open_retry(
@@ -161,3 +186,90 @@ def format_cancel_result(result: CancelResult) -> str:
 def notify_cancel_result(result: CancelResult, output_fn: OutputFn = print) -> None:
     """Emit formatted cancellation result to console."""
     output_fn(format_cancel_result(result))
+
+
+def is_interrupt_key_sequence(data: bytes) -> bool:
+    """Detect ASCII ETX (0x03) or Kitty CSI-u Ctrl+C (including Bopomofo ㄏ=12559)."""
+    if b"\x03" in data:
+        return True
+    for match in _KITTY_CSI_U_RE.finditer(data):
+        mod = int(match.group(3))
+        if mod < 1 or ((mod - 1) & 4) == 0 or ((mod - 1) & ~5) != 0:
+            continue
+        key_code = int(match.group(1))
+        base_key = int(match.group(2)) if match.group(2) is not None else None
+        if key_code in _INTERRUPT_KEY_CODES or (
+            base_key is not None and base_key in _INTERRUPT_BASE_KEYS
+        ):
+            return True
+    return False
+
+
+@contextmanager
+def tty_interrupt_watcher(
+    stop_event: threading.Event,
+    *,
+    enabled: bool = True,
+    stream: Any = None,
+    poll_interval: float = 0.05,
+) -> Iterator[None]:
+    """Watch POSIX TTY for raw Ctrl+C / Kitty CSI-u interrupt sequences while waiting."""
+    if not enabled or os.name != "posix" or stop_event.is_set():
+        yield
+        return
+
+    try:
+        import select
+        import termios
+        import tty
+    except ImportError:
+        yield
+        return
+
+    target = sys.stdin if stream is None else stream
+    if target is None or not hasattr(target, "isatty") or not hasattr(target, "fileno"):
+        yield
+        return
+
+    try:
+        if not target.isatty():
+            yield
+            return
+        fd = int(target.fileno())
+        old_attrs = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    except (OSError, ValueError, termios.error):
+        yield
+        return
+
+    local_done = threading.Event()
+
+    def _watch() -> None:
+        buf = b""
+        while not local_done.is_set() and not stop_event.is_set():
+            try:
+                readable, _, _ = select.select([fd], [], [], poll_interval)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            try:
+                chunk = os.read(fd, 64)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf = (buf + chunk)[-64:]
+            if is_interrupt_key_sequence(buf):
+                stop_event.set()
+                break
+
+    watcher = threading.Thread(target=_watch, name="tty-interrupt-watcher", daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        local_done.set()
+        watcher.join(timeout=0.3)
+        with contextlib.suppress(OSError, ValueError, termios.error):
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)

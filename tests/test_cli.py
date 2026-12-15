@@ -381,4 +381,63 @@ def test_main_wires_orchestrator_with_injected_client_factory(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_main_wires_shared_stop_event_and_restores_signal_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    captured_stop_events: list[object] = []
+
+    class _CapturingOrchestrator:
+        def __init__(self, **kwargs: object) -> None:
+            captured_stop_events.append(kwargs.get("stop_event"))
+            # Verify SIGINT/SIGTERM handlers installed while inside main()
+            assert signal.getsignal(signal.SIGINT) is not prev_sigint
+            assert signal.getsignal(signal.SIGTERM) is not prev_sigterm
+            # Simulate SIGTERM arriving during orchestrator run
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        def run(self, _req: object) -> object:
+            from vghtpe_booking.orchestrator import OrchestratorOutcome, OrchestratorStatus
+
+            ev = captured_stop_events[-1]
+            assert hasattr(ev, "is_set") and ev.is_set()
+            return OrchestratorOutcome(status=OrchestratorStatus.ABORTED, exit_code=130)
+
+    class _StubClient:
+        def prewarm(self) -> None:
+            return
+
+        def book(self, _req: object) -> object:
+            raise AssertionError("not called")
+
+        def cancel(self, _req: object, _res: object = None) -> object:
+            raise AssertionError("not called")
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr("vghtpe_booking.cli.BookingOrchestrator", _CapturingOrchestrator)
+
+    inputs = iter(["A123456789", "1990-05-20", "心臟內科", "2026-12-20", "王小明", "上午"])
+    rc = main(
+        argv=["--base-url", "http://127.0.0.1:8080/reg"],
+        input_fn=lambda _: next(inputs),
+        secret_input_fn=lambda _: "",
+        output_fn=lambda _: None,
+        clock=lambda: datetime(2026, 12, 8, 12, 0, 0, tzinfo=TAIPEI_TZ),
+        client_factory=lambda _c: _StubClient(),  # type: ignore[arg-type,return-value]
+    )
+
+    assert rc == 130
+    assert len(captured_stop_events) == 1
+    assert captured_stop_events[0] is not None
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+
 

@@ -503,3 +503,64 @@ def test_orchestrator_cancel_user_aborted_retry_interrupt_and_close_base_excepti
             output_fn=lambda _: None,
         ).run(req3)
     assert req3.credentials.is_cleared
+
+
+def test_orchestrator_pty_bopomofo_kitty_ctrl_c_aborts_wait_quickly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+
+    if os.name != "posix":
+        pytest.skip("POSIX PTY required")
+
+    import pty
+    import termios
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        before_attrs = termios.tcgetattr(slave_fd)
+        stop_event = threading.Event()
+        start_now = datetime(2026, 7, 31, 20, 0, 0, tzinfo=TAIPEI_TZ)
+        scheduler = BookingScheduler(
+            clock=lambda: start_now,
+            stop_event=stop_event,
+            poll_interval_seconds=1.0,
+        )
+        client = _FakeClient()
+        req = _make_request()
+        outputs: list[str] = []
+
+        def trigger_kitty_ctrl_c() -> None:
+            time.sleep(0.05)
+            os.write(master_fd, b"\x1b[12559;5u")
+
+        with os.fdopen(slave_fd, "rb", buffering=0) as slave_stream:
+            monkeypatch.setattr("sys.stdin", slave_stream)
+            sender = threading.Thread(target=trigger_kitty_ctrl_c, daemon=True)
+            sender.start()
+            t0 = time.monotonic()
+            outcome = BookingOrchestrator(
+                scheduler=scheduler,
+                client=client,
+                input_fn=input,
+                output_fn=outputs.append,
+                prewarm_seconds=180.0,
+                stop_event=stop_event,
+            ).run(req)
+            elapsed = time.monotonic() - t0
+            sender.join(timeout=1.0)
+            after_attrs = termios.tcgetattr(slave_fd)
+
+        lflag_mask = termios.ICANON | termios.ECHO | termios.ISIG
+        assert outcome.status == OrchestratorStatus.ABORTED
+        assert outcome.exit_code == 130
+        assert elapsed < 0.8
+        assert stop_event.is_set()
+        assert after_attrs[0:3] == before_attrs[0:3]
+        assert (after_attrs[3] & lflag_mask) == (before_attrs[3] & lflag_mask)
+        assert after_attrs[4:] == before_attrs[4:]
+        assert req.credentials.is_cleared
+        assert any("已中斷" in line for line in outputs)
+    finally:
+        os.close(master_fd)

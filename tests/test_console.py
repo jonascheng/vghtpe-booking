@@ -1,12 +1,21 @@
+import io
+import os
+import threading
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from vghtpe_booking.console import (
+    format_duration_zh,
+    is_interrupt_key_sequence,
     notify_booking_result,
     notify_cancel_result,
     notify_schedule_plan,
+    notify_wait_tick,
     prompt_cancel_confirmation,
     prompt_cancel_retry,
+    tty_interrupt_watcher,
 )
 from vghtpe_booking.models import BookingResult, CancelResult, FailureReason, SessionPeriod
 from vghtpe_booking.scheduler import compute_schedule
@@ -139,12 +148,88 @@ def test_prompt_cancel_retry_accepts_retry_keywords() -> None:
             prompt_cancel_retry(input_fn=lambda _, val=word: val, output_fn=lambda _: None) is False
         )
 
-    import pytest
-
     def raise_interrupt(_prompt: str) -> str:
         raise KeyboardInterrupt()
 
     with pytest.raises(KeyboardInterrupt):
         prompt_cancel_retry(input_fn=raise_interrupt, output_fn=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    ("remaining_seconds", "expected"),
+    [
+        (-5, "0 秒"),
+        (0, "0 秒"),
+        (45, "45 秒"),
+        (60, "1 分 0 秒"),
+        (5297, "1 小時 28 分 17 秒"),
+        (5267, "1 小時 27 分 47 秒"),
+        (90061, "1 天 1 小時 1 分 1 秒"),
+        (5297.9, "1 小時 28 分 17 秒"),
+    ],
+)
+def test_format_duration_zh_and_notify_wait_tick(
+    remaining_seconds: float,
+    expected: str,
+) -> None:
+    assert format_duration_zh(remaining_seconds) == expected
+
+    lines: list[str] = []
+    notify_wait_tick(remaining_seconds, output_fn=lines.append)
+    assert lines == [f"[排程倒數] 距離開放掛號尚餘 {expected}..."]
+
+
+@pytest.mark.parametrize(
+    ("seq", "expected"),
+    [
+        (b"\x03", True),
+        (b"\x1b[12559;5u", True),
+        (b"\x1b[12559::99;5u", True),
+        (b"\x1b[99;5u", True),
+        (b"\x1b[67;6u", True),
+        (b"abc\x1b[12559;5u", True),
+        (b"c", False),
+        (b"\x1b[99;3u", False),
+        (b"\x1b[97;5u", False),
+        (b"\x1b[12559;1u", False),
+    ],
+)
+def test_is_interrupt_key_sequence_positive_and_negative(seq: bytes, expected: bool) -> None:
+    assert is_interrupt_key_sequence(seq) is expected
+
+
+def test_tty_interrupt_watcher_noop_when_non_tty_or_disabled() -> None:
+    stop_event = threading.Event()
+    fake_stream = io.StringIO("\x03")
+    with tty_interrupt_watcher(stop_event, enabled=True, stream=fake_stream):
+        assert not stop_event.is_set()
+    with tty_interrupt_watcher(stop_event, enabled=False, stream=fake_stream):
+        assert not stop_event.is_set()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PTY required")
+def test_tty_interrupt_watcher_pty_wakes_on_kitty_bopomofo_ctrl_c_and_restores_termios() -> None:
+    import pty
+    import termios
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        before_attrs = termios.tcgetattr(slave_fd)
+        stop_event = threading.Event()
+        with os.fdopen(slave_fd, "rb", buffering=0) as slave_stream:
+            with tty_interrupt_watcher(
+                stop_event, enabled=True, stream=slave_stream, poll_interval=0.01
+            ):
+                during_attrs = termios.tcgetattr(slave_fd)
+                assert (during_attrs[3] & (termios.ICANON | termios.ECHO)) == 0
+                os.write(master_fd, b"\x1b[12559;5u")
+                assert stop_event.wait(timeout=0.5) is True
+            after_attrs = termios.tcgetattr(slave_fd)
+        lflag_mask = termios.ICANON | termios.ECHO | termios.ISIG
+        assert after_attrs[0:3] == before_attrs[0:3]
+        assert (after_attrs[3] & lflag_mask) == (before_attrs[3] & lflag_mask)
+        assert after_attrs[4:] == before_attrs[4:]
+    finally:
+        os.close(master_fd)
 
 
