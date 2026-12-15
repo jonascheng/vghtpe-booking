@@ -4,10 +4,10 @@
 
 ## 核心特色
 
-- **自動排程與預熱喚醒**：依北榮「可預約 27 天內（含當日）門診、每日 `00:00`（`Asia/Taipei`）開放新名額」與當日截止時間（上午 `10:00`、下午 `15:00`、夜診 `19:00`）自動倒數；開放前預設提前 `180` 秒啟動瀏覽器預熱。
+- **自動排程與預熱喚醒**：依北榮「可預約 27 天內（含當日）門診、每日 `00:00`（`Asia/Taipei`）開放新名額」與當日截止時間（上午 `10:00`、下午 `15:00`、夜診 `19:00`）自動倒數，倒數提示以中文可讀格式顯示剩餘時間（例如 `1 小時 28 分 17 秒`）；開放前預設提前 `180` 秒啟動瀏覽器預熱。
 - **合規人機協作（HITL）**：自動導航、配對科別／醫師／日期午別與代填非驗證碼欄位。遇 Cloudflare Managed Challenge **一律暫停並提示使用者在可見瀏覽器視窗手動完成**；遇站內圖形驗證碼（`captcha.jpg`）時由 Gemini API 辨識並代填驗證碼欄，**由使用者核對後親自按 Enter 送出，工具永遠不替使用者送出含驗證碼的表單**；辨識做不到時自動退回手動輸入（零反偵測繞過；連線實院時嚴禁 `--headless`）。見 [驗證碼代填](#驗證碼代填) 與 [ADR 0001](docs/adr/0001-captcha-assist-human-submit.md)。
-- **結果通知與回覆取消閉環**：透過 Console 清楚通知掛號成功（看診號碼、診間、日期午別、醫師）或失敗原因（額滿、停診、請假、逾時、驗證碼錯誤、重複掛號等）；掛號成功後若使用者輸入 `取消` / `cancel` / `y` / `yes`，即自動開啟 `qryRes.do` 協助完成取消掛號。
-- **敏感個資記憶體保護**：身分證字號／新式居留證號、西元或民國出生年月日與選用網路掛號密碼於執行期間僅存放於記憶體（`SecretValue` `bytearray` 歸零），handler 層日誌全面遮罩，結束或 `Ctrl+C` 中斷即清除。若使用選用 `.env` 預填設定，本機 `.env` 檔案由使用者自行保管（程式會檢查 POSIX 權限並在過寬時提示 `chmod 600`）。
+- **結果通知與回覆取消閉環**：透過 Console 清楚通知掛號成功（看診號碼、診間、日期午別、醫師）或失敗原因（額滿、停診、請假、逾時、驗證碼錯誤、重複掛號等）；掛號成功後若使用者輸入 `取消` / `cancel` / `y` / `yes`，優先於掛號結果頁（`queryResultReturn.do`）原位定位並點選取消掛號，僅在無法原位定位該筆預約時才回退至 `qryRes.do` 協助完成取消。
+- **敏感個資記憶體保護與即時中斷**：身分證字號／新式居留證號、西元或民國出生年月日與選用網路掛號密碼於執行期間僅存放於記憶體（`SecretValue` `bytearray` 歸零），handler 層日誌全面遮罩，結束或等待／掛號期間按 `Ctrl+C` 即時中斷即清除（TTY 監聽支援 Kitty CSI-u 協定與注音輸入法狀態下的 `Ctrl+C`）。若使用選用 `.env` 預填設定，本機 `.env` 檔案由使用者自行保管（程式會檢查 POSIX 權限並在過寬時提示 `chmod 600`）。
 
 ## 環境需求
 
@@ -18,8 +18,24 @@
 ## 安裝與啟動
 
 ```bash
-cd /Users/jonas/Git/personal/vghtpe-booking
+cd vghtpe-booking
 uv sync
+```
+
+### 使用 Makefile（推薦）
+
+專案根目錄提供 [`Makefile`](Makefile)，可簡化日常檢查與啟動：
+
+```bash
+make                  # 或 make help：顯示可用指令與 ENV_FILE 範例
+make dry-run          # 僅驗證 .env／輸入與計算排程（不開瀏覽器）
+make run              # 正式啟動掛號排程（macOS 自動加 caffeinate -i 防睡眠）
+make test             # 執行完整測試套件
+make lint             # 執行 ruff 與 mypy 檢查
+
+# 選用參數：指定自訂環境檔
+make dry-run ENV_FILE=.env.mom
+make run ENV_FILE=.env.mom
 ```
 
 ### 1. Dry-Run（僅驗證輸入與查看排程時刻，不開瀏覽器）
@@ -91,25 +107,29 @@ chmod 600 .env
 所有自動化測試皆使用本地 HTML Fixtures 與零外部流量的本地 `FakeVghtpeServer`（`127.0.0.1:0`），不會對真實醫院發送請求。
 
 ```bash
+make test             # 等同 uv run pytest -v
+make lint             # 等同下列 ruff 與 mypy 檢查
+# 或直接執行：
 uv run pytest -v
-uv run ruff check .
-uv run mypy src
+uv run ruff check src tests
+uv run mypy
 ```
 
 ## 專案結構
 
 ```text
-src/vghtpe_booking/
-├── __main__.py       # `python -m vghtpe_booking` 入口
-├── cli.py            # CLI 參數驗證、互動輸入與常駐入口
-├── orchestrator.py   # 排程、預熱、開搶重試、通知與取消閉環編排
-├── scheduler.py      # Asia/Taipei 27 天/00:00 開放與截止排程計算
-├── browser.py        # BookingClient Protocol 與 Playwright HITL 引擎
-├── captcha_assist.py # 圖形驗證碼辨識器（Gemini API，標準函式庫 HTTP，只辨識不送出）
-├── parser.py         # 北榮頁面（科別／時段表／結果頁／查詢取消）純函式解析
-├── vghtpe_config.py  # 集中式站台 URL、DOM Selector 與實院安全防護
-├── console.py        # Console 通知與取消確認／重試互動
-├── models.py         # 領域模型與結果狀態
-├── validation.py     # 身分證／居留證與西元／民國日期驗證
-└── security.py       # 記憶體秘密歸零與 handler 層日誌遮罩
+├── Makefile              # 常用啟動（run / dry-run，含 macOS caffeinate -i）、test 與 lint 指令
+└── src/vghtpe_booking/
+    ├── __main__.py       # `python -m vghtpe_booking` 入口
+    ├── cli.py            # CLI 參數驗證、互動輸入、訊號／即時中斷處理與常駐入口
+    ├── orchestrator.py   # 排程、預熱、開搶重試、通知與取消閉環編排
+    ├── scheduler.py      # Asia/Taipei 27 天/00:00 開放與截止排程計算
+    ├── browser.py        # BookingClient Protocol 與 Playwright HITL 引擎
+    ├── captcha_assist.py # 圖形驗證碼辨識器（Gemini API，標準函式庫 HTTP，只辨識不送出）
+    ├── parser.py         # 北榮頁面（科別／時段表／結果頁／查詢取消）純函式解析
+    ├── vghtpe_config.py  # `.env` 載入與權限檢查、集中式站台 URL、DOM Selector 與實院安全防護
+    ├── console.py        # Console 通知、中文倒數格式、TTY 即時中斷監聽與取消確認／重試互動
+    ├── models.py         # 領域模型與結果狀態
+    ├── validation.py     # 身分證／居留證與西元／民國日期驗證
+    └── security.py       # 記憶體秘密歸零與 handler 層日誌遮罩
 ```
