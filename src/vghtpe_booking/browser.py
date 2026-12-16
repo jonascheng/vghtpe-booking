@@ -5,12 +5,24 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
+from datetime import date
 from types import TracebackType
 from typing import Any, Protocol, runtime_checkable
 
+from vghtpe_booking.captcha_assist import (
+    ASSIST_FAILED_FORMAT,
+    ASSISTED_FORMAT,
+    REASON_FIELD_NOT_EMPTY,
+    REASON_NO_IMAGE,
+    REASON_SERVICE_ERROR,
+    CaptchaAssistError,
+    CaptchaRecognizer,
+    normalize_captcha_text,
+)
 from vghtpe_booking.models import (
     BookingRequest,
     BookingResult,
@@ -36,6 +48,7 @@ from vghtpe_booking.vghtpe_config import VghtpeConfig
 
 HitlCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
+AssistFailedCallback = Callable[[str], None]
 BrowserLauncher = Callable[[VghtpeConfig], tuple[Callable[[], None], Any]]
 
 _MAX_RATE_LIMIT_RETRIES = 2
@@ -47,6 +60,69 @@ _SLOT_STATUS_TO_FAILURE: dict[ClinicSlotStatus, FailureReason] = {
     ClinicSlotStatus.ON_LEAVE: FailureReason.CLOSED_OR_LEAVE,
     ClinicSlotStatus.PAST_CUTOFF: FailureReason.PAST_CUTOFF,
 }
+
+
+_FILL_FORM_JS = """
+({url, src, code, inputSel, imgSel}) => {
+  const input = document.querySelector(inputSel);
+  const img = document.querySelector(imgSel);
+  if (location.href !== url || !input || !img || img.getAttribute('src') !== src) {
+    return 'discard';
+  }
+  if (input.value !== '') {
+    return 'not-empty';
+  }
+  input.value = code;
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.focus();
+  input.select();
+  return 'filled';
+}
+"""
+
+_ASSIST_FILLED = object()
+_ASSIST_DISCARDED = object()
+
+
+class _AbortEvent(threading.Event):
+    """Event handed to the recognizer; ``is_set`` also notices a closed page.
+
+    The recognizer polls it from the thread that called ``recognize`` (the Playwright thread),
+    so touching the page here is safe. A short ``wait_for_timeout`` lets Playwright deliver the
+    page-closed event; a closed page counts as "abort now" within the recognizer's poll tick.
+    """
+
+    def __init__(self, stop_event: threading.Event, page: Any) -> None:
+        super().__init__()
+        self._stop = stop_event
+        self._page = page
+
+    def is_set(self) -> bool:
+        if self._stop.is_set() or super().is_set():
+            return True
+        try:
+            self._page.wait_for_timeout(1)
+            closed = bool(self._page.is_closed())
+        except Exception as exc:
+            closed = _is_target_closed_error(exc) or self._page_is_closed()
+        if closed:
+            self.set()
+        return super().is_set()
+
+    def _page_is_closed(self) -> bool:
+        try:
+            return bool(self._page.is_closed())
+        except Exception:
+            return False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Poll ``is_set`` so a waiting caller also notices a stop or a closed page."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
 
 
 class _RateLimitedError(RuntimeError):
@@ -133,6 +209,14 @@ def _default_captcha_prompt(stage: str, url: str) -> None:
     print(f"[人機協作] 請於開啟的瀏覽器手動輸入圖形驗證碼並送出（{stage}）：{url}")
 
 
+def _default_captcha_assisted_prompt(stage: str, url: str) -> None:
+    print(ASSISTED_FORMAT.format(stage=stage, url=url))
+
+
+def _default_captcha_assist_failed(reason: str) -> None:
+    print(ASSIST_FAILED_FORMAT.format(reason=reason))
+
+
 def _default_browser_launcher(config: VghtpeConfig) -> tuple[Callable[[], None], Any]:
     """Launch a normal visible (or configured) Playwright browser without stealth hacks."""
     from playwright.sync_api import sync_playwright
@@ -165,6 +249,29 @@ def _default_browser_launcher(config: VghtpeConfig) -> tuple[Callable[[], None],
     return _cleanup, page
 
 
+def _format_date_variants(visit_date: date) -> tuple[str, ...]:
+    variants = [
+        f"{visit_date.year:04d}-{visit_date.month:02d}-{visit_date.day:02d}",
+        f"{visit_date.year:04d}/{visit_date.month:02d}/{visit_date.day:02d}",
+        f"{visit_date.year:04d}{visit_date.month:02d}{visit_date.day:02d}",
+        f"{visit_date.year:04d}-{visit_date.month}-{visit_date.day}",
+        f"{visit_date.year:04d}/{visit_date.month}/{visit_date.day}",
+    ]
+    roc_year = visit_date.year - 1911
+    if roc_year >= 1:
+        variants.extend(
+            [
+                f"{roc_year:03d}-{visit_date.month:02d}-{visit_date.day:02d}",
+                f"{roc_year:03d}/{visit_date.month:02d}/{visit_date.day:02d}",
+                f"{roc_year}-{visit_date.month:02d}-{visit_date.day:02d}",
+                f"{roc_year}/{visit_date.month:02d}/{visit_date.day:02d}",
+                f"{roc_year}-{visit_date.month}-{visit_date.day}",
+                f"{roc_year}/{visit_date.month}/{visit_date.day}",
+            ]
+        )
+    return tuple(dict.fromkeys(variants))
+
+
 class PlaywrightHitlBookingClient:
     """Playwright-backed VGHTPE HITL booking engine (never solves/bypasses challenges)."""
 
@@ -175,6 +282,9 @@ class PlaywrightHitlBookingClient:
         on_cloudflare_challenge: HitlCallback | None = None,
         on_captcha_required: HitlCallback | None = None,
         on_status: StatusCallback | None = None,
+        captcha_recognizer: CaptchaRecognizer | None = None,
+        on_captcha_assisted: HitlCallback | None = None,
+        on_captcha_assist_failed: AssistFailedCallback | None = None,
         stop_event: threading.Event | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
@@ -187,6 +297,9 @@ class PlaywrightHitlBookingClient:
         self._on_cf = on_cloudflare_challenge or _default_cloudflare_prompt
         self._on_captcha = on_captcha_required or _default_captcha_prompt
         self._on_status = on_status
+        self._recognizer = captcha_recognizer
+        self._on_assisted = on_captcha_assisted or _default_captcha_assisted_prompt
+        self._on_assist_failed = on_captcha_assist_failed or _default_captcha_assist_failed
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._sleep_fn = sleep_fn if sleep_fn is not None else self._default_sleep
         self._monotonic = monotonic_fn
@@ -221,7 +334,7 @@ class PlaywrightHitlBookingClient:
         if self._stop_event.is_set():
             raise InterruptedError("操作已由使用者中斷。")
         if self._page is not None and self._page.is_closed():
-            self.close()
+            self._close_browser()
         if self._page is None:
             self._cleanup, self._page = self._launcher(self._config)
         return self._page
@@ -330,12 +443,83 @@ class PlaywrightHitlBookingClient:
             return
 
         self._logger.info("Image CAPTCHA detected at stage=%s; waiting for manual submit", stage)
-        self._on_captcha(stage, page.url)
+        self._announce_captcha(stage, page)
         self._poll_until(
             lambda: done_predicate(page.url, self._read_page_content(page)),
             "等待使用者輸入圖形驗證碼並送出逾時。",
         )
         page.wait_for_load_state("domcontentloaded")
+
+    def _announce_captcha(self, stage: str, page: Any) -> None:
+        """Try one fill-only captcha assist, then tell the user what to do next."""
+        if self._recognizer is None:
+            self._on_captcha(stage, page.url)
+            return
+        outcome = self._assist_captcha(page)
+        if outcome is _ASSIST_FILLED:
+            self._on_assisted(stage, page.url)
+        elif outcome is _ASSIST_DISCARDED:
+            return
+        else:
+            self._on_assist_failed(str(outcome))
+            self._on_captcha(stage, page.url)
+
+    def _assist_captcha(self, page: Any) -> object:
+        """Return _ASSIST_FILLED, _ASSIST_DISCARDED, or a fixed failure reason string.
+
+        Fill-only: this never clicks, presses Enter, or submits.
+        """
+        recognizer = self._recognizer
+        assert recognizer is not None
+        sel = self._config.selectors
+        budget = self._config.captcha_assist_timeout_seconds
+        deadline = self._monotonic() + budget
+        self._check_aborted()
+        try:
+            image = page.locator(sel.captcha_img).first
+            shot_url = page.url
+            shot_src = image.get_attribute("src", timeout=1000.0)
+            png = image.screenshot(type="png", timeout=min(budget, 1.0) * 1000.0)
+        except Exception as exc:
+            if _is_target_closed_error(exc):
+                raise
+            return REASON_NO_IMAGE
+        if not isinstance(png, bytes) or not png:
+            return REASON_NO_IMAGE
+        abort = _AbortEvent(self._stop_event, page)
+        try:
+            raw = recognizer.recognize(png, max(deadline - self._monotonic(), 0.0), abort)
+            code = normalize_captcha_text(raw)
+        except InterruptedError:
+            recognizer.close()
+            self._check_aborted()  # a closed page is classified like base does
+            raise
+        except CaptchaAssistError as exc:
+            return exc.reason
+        except Exception:
+            return REASON_SERVICE_ERROR
+        self._check_aborted()
+        try:
+            # One in-page step: compare, check empty, fill, focus, select. Nothing is submitted.
+            verdict = page.evaluate(
+                _FILL_FORM_JS,
+                {
+                    "url": shot_url,
+                    "src": shot_src,
+                    "code": code,
+                    "inputSel": sel.input_code,
+                    "imgSel": sel.captcha_img,
+                },
+            )
+        except Exception as exc:
+            if _is_target_closed_error(exc):
+                raise
+            return _ASSIST_DISCARDED
+        if verdict == "not-empty":
+            return REASON_FIELD_NOT_EMPTY
+        if verdict != "filled":
+            return _ASSIST_DISCARDED
+        return _ASSIST_FILLED
 
     def _find_cancel_locator(
         self,
@@ -357,14 +541,76 @@ class PlaywrightHitlBookingClient:
                 loc = page.locator(selector)
                 if loc.count() > 0:
                     return loc.first
-        if total_reservations == 1:
+        rows = page.locator("tr")
+        row_count = rows.count()
+        if not token and row_count > 0:
+            date_variants = _format_date_variants(matched.visit_date)
+            doctor = matched.doctor_name.strip()
+            queue_num = matched.queue_number.strip()
+            queue_re = (
+                re.compile(rf"(?<![0-9A-Za-z/-]){re.escape(queue_num)}(?![0-9A-Za-z/-])")
+                if queue_num
+                else None
+            )
+            matching_buttons: list[Any] = []
+            for idx in range(row_count):
+                row_loc = rows.nth(idx)
+                if row_loc.locator("tr").count() > 0:
+                    continue
+                raw_text = row_loc.inner_text() if hasattr(row_loc, "inner_text") else ""
+                row_text = re.sub(r"\s+", " ", raw_text).strip()
+                if "已取消" in row_text:
+                    continue
+                if not any(dv in row_text for dv in date_variants):
+                    continue
+                if doctor and doctor not in row_text:
+                    continue
+                if queue_re is not None and not queue_re.search(row_text):
+                    continue
+                btn = row_loc.locator(self._config.selectors.cancel_action)
+                btn_count = btn.count()
+                if btn_count > 1:
+                    return None
+                if btn_count == 1:
+                    matching_buttons.append(btn.first)
+            if len(matching_buttons) == 1:
+                return matching_buttons[0]
+            return None
+
+        # Only fall back to page-wide cancel_action when no <tr> table rows exist (unit doubles),
+        # preventing accidental clicks on sidebar navigation links like "查詢及取消掛號".
+        if row_count == 0 and total_reservations == 1:
             loc = page.locator(self._config.selectors.cancel_action)
-            if loc.count() > 0:
+            if loc.count() == 1:
                 return loc.first
         return None
 
+    def _click_cancel_and_parse(
+        self,
+        page: Any,
+        cancel_loc: Any,
+        secrets: list[str],
+    ) -> CancelResult:
+        def _accept_dialog(dialog: Any) -> None:
+            dialog.accept()
+
+        self._throttle()
+        self._check_aborted()
+        page.once("dialog", _accept_dialog)
+        try:
+            cancel_loc.click()
+            page.wait_for_load_state("domcontentloaded")
+        finally:
+            if hasattr(page, "remove_listener"):
+                with contextlib.suppress(Exception):
+                    page.remove_listener("dialog", _accept_dialog)
+
+        return parse_cancel_result(self._read_page_content(page), secrets=secrets)
+
     def prewarm(self) -> None:
         """Open home.do and pause for manual Cloudflare completion if challenged."""
+        if self._recognizer is not None:
+            self._recognizer.start()
         try:
             page = self._ensure_page()
             if self._on_status is not None:
@@ -443,7 +689,13 @@ class PlaywrightHitlBookingClient:
                 return 'name="oregForm"' not in html
 
             self._wait_for_captcha_submission("book", page, _book_done)
-            return parse_booking_result(self._read_page_content(page), secrets=secrets)
+            return parse_booking_result(
+                self._read_page_content(page),
+                secrets=secrets,
+                target_visit_date=request.visit_date,
+                target_doctor_name=request.doctor_name,
+                target_session=request.session,
+            )
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 return BookingResult(
@@ -467,10 +719,50 @@ class PlaywrightHitlBookingClient:
         request: BookingRequest,
         booking_result: BookingResult | None = None,
     ) -> CancelResult:
-        """Navigate to qryRes.do, wait for HITL login, and cancel the matched reservation."""
+        """Cancel matched reservation in-place if present, else fall back to qryRes.do."""
         secrets = request.collect_secrets()
         try:
             page = self._ensure_page()
+            target_date = (
+                booking_result.visit_date
+                if booking_result is not None and booking_result.visit_date is not None
+                else request.visit_date
+            )
+            target_doctor = (
+                booking_result.doctor_name
+                if booking_result is not None and booking_result.doctor_name
+                else request.doctor_name
+            )
+            target_session = (
+                booking_result.session
+                if booking_result is not None and booking_result.session is not None
+                else request.session
+            )
+            target_queue = (
+                booking_result.queue_number
+                if booking_result is not None and booking_result.queue_number
+                else None
+            )
+
+            # Prefer in-place cancellation when the current page (e.g. queryResultReturn.do
+            # right after booking) already lists the active target reservation.
+            current_html = self._read_page_content(page)
+            if current_html:
+                in_place_reservations = parse_reservations(current_html)
+                in_place_matched = match_reservation(
+                    in_place_reservations,
+                    target_date,
+                    target_doctor,
+                    target_session,
+                    queue_number=target_queue,
+                )
+                if in_place_matched is not None:
+                    in_place_loc = self._find_cancel_locator(
+                        page, in_place_matched, len(in_place_reservations)
+                    )
+                    if in_place_loc is not None:
+                        return self._click_cancel_and_parse(page, in_place_loc, secrets)
+
             self._goto(self._config.qry_res_url())
             self._wait_through_cloudflare("qry_res", page)
 
@@ -496,23 +788,13 @@ class PlaywrightHitlBookingClient:
                     detail="查無可取消之網路掛號預約紀錄。",
                 )
 
-            target_date = (
-                booking_result.visit_date
-                if booking_result is not None and booking_result.visit_date is not None
-                else request.visit_date
+            matched = match_reservation(
+                reservations,
+                target_date,
+                target_doctor,
+                target_session,
+                queue_number=target_queue,
             )
-            target_doctor = (
-                booking_result.doctor_name
-                if booking_result is not None and booking_result.doctor_name
-                else request.doctor_name
-            )
-            target_session = (
-                booking_result.session
-                if booking_result is not None and booking_result.session is not None
-                else request.session
-            )
-
-            matched = match_reservation(reservations, target_date, target_doctor, target_session)
             if matched is None:
                 return CancelResult(
                     success=False,
@@ -528,21 +810,7 @@ class PlaywrightHitlBookingClient:
                     detail="無法精準定位目標預約之取消按鈕，已中止操作以避免誤刪。",
                 )
 
-            def _accept_dialog(dialog: Any) -> None:
-                dialog.accept()
-
-            self._throttle()
-            self._check_aborted()
-            page.once("dialog", _accept_dialog)
-            try:
-                cancel_loc.click()
-                page.wait_for_load_state("domcontentloaded")
-            finally:
-                if hasattr(page, "remove_listener"):
-                    with contextlib.suppress(Exception):
-                        page.remove_listener("dialog", _accept_dialog)
-
-            return parse_cancel_result(self._read_page_content(page), secrets=secrets)
+            return self._click_cancel_and_parse(page, cancel_loc, secrets)
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 return CancelResult(
@@ -562,6 +830,13 @@ class PlaywrightHitlBookingClient:
             )
 
     def close(self) -> None:
+        try:
+            self._close_browser()
+        finally:
+            if self._recognizer is not None:
+                self._recognizer.close()
+
+    def _close_browser(self) -> None:
         if self._cleanup is not None:
             try:
                 self._cleanup()

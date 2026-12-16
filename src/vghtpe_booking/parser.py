@@ -26,6 +26,45 @@ from vghtpe_booking.vghtpe_config import VghtpeSelectors
 _BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _DATE_IN_TEXT_RE = re.compile(r"(\d{3,4}[-/]\d{1,2}[-/]\d{1,2})")
 _SESSION_IN_TEXT_RE = re.compile(r"(上午診|下午診|夜間診|夜診|上午|早上|下午|夜間|晚上)")
+_OK00_CODE_RE = re.compile(r"代碼[：:\s]*OK00\b", re.IGNORECASE)
+_STATUS_CODE_RE = re.compile(r"代碼[：:\s]*([A-Za-z0-9_-]+)")
+_NOTICE_CUTOFF_MARKERS: tuple[str, ...] = ("一般門診預約掛號結果及注意事項",)
+_SIDEBAR_MARKERS: tuple[str, ...] = ("醫師請假公告", "掛號首頁", "查詢及取消掛號")
+_BOOKING_HARD_FAILURE_KEYWORDS: tuple[str, ...] = ("掛號失敗", "預約失敗", "無法掛號")
+_BOOKING_FAILURE_KEYWORDS: tuple[str, ...] = (*_BOOKING_HARD_FAILURE_KEYWORDS, "失敗", "錯誤")
+_BOOKING_SUCCESS_KEYWORDS: tuple[str, ...] = ("掛號成功", "您的掛號", "預約成功", "完成掛號")
+_CANCEL_FAILURE_KEYWORDS: tuple[str, ...] = ("取消失敗", "失敗", "錯誤", "無法取消")
+_CANCEL_SUCCESS_KEYWORDS: tuple[str, ...] = ("取消成功", "取消掛號成功", "已取消", "異動完成")
+_MAIN_CONTENT_MARKERS: tuple[str, ...] = (
+    "掛號紀錄查詢結果",
+    "代碼：",
+    "代碼:",
+    *_BOOKING_SUCCESS_KEYWORDS,
+    *_BOOKING_HARD_FAILURE_KEYWORDS,
+    "取消失敗",
+    "取消成功",
+    "取消掛號成功",
+)
+_RESULT_HEADER_ALIASES: dict[str, str] = {
+    "日期": "visit_date",
+    "看診日期": "visit_date",
+    "科別": "department",
+    "看診科別": "department",
+    "時段": "session",
+    "午別": "session",
+    "看診時段": "session",
+    "看診午別": "session",
+    "診間": "room_number",
+    "診間號碼": "room_number",
+    "醫師": "doctor_name",
+    "看診醫師": "doctor_name",
+    "序號": "queue_number",
+    "看診序號": "queue_number",
+    "看診號": "queue_number",
+    "看診號碼": "queue_number",
+    "狀態": "status",
+    "掛號狀態": "status",
+}
 
 _FAILURE_RULES: tuple[tuple[tuple[str, ...], FailureReason], ...] = (
     (("額滿關診", "停診", "請假", "休診"), FailureReason.CLOSED_OR_LEAVE),
@@ -34,7 +73,23 @@ _FAILURE_RULES: tuple[tuple[tuple[str, ...], FailureReason], ...] = (
     (("驗證碼",), FailureReason.CAPTCHA_INVALID),
     (("重複掛號", "已掛過", "同時段", "不可重複"), FailureReason.DUPLICATE_BOOKING),
     (("爽約", "停權", "暫停網路"), FailureReason.SUSPENDED),
-    (("查無", "資料錯誤", "密碼錯誤", "身分證", "病歷", "生日"), FailureReason.PATIENT_NOT_FOUND),
+    (
+        (
+            "查無",
+            "資料錯誤",
+            "資料不符",
+            "密碼錯誤",
+            "基本資料錯誤",
+            "基本資料不符",
+            "病歷錯誤",
+            "病歷不符",
+            "身分證錯誤",
+            "身分證不符",
+            "生日錯誤",
+            "生日不符",
+        ),
+        FailureReason.PATIENT_NOT_FOUND,
+    ),
 )
 
 
@@ -416,25 +471,256 @@ def _extract_labeled_fields(soup: BeautifulSoup) -> dict[str, str]:
     return fields
 
 
+@dataclass(frozen=True)
+class _LiveResultRecord:
+    """Parsed row from live queryResultReturn.do booking history table."""
+
+    visit_date: date | None
+    session: SessionPeriod
+    department: str | None
+    doctor_name: str | None
+    room_number: str | None
+    queue_number: str | None
+
+
+def _contains_main_marker(text: str) -> bool:
+    return any(marker in text for marker in _MAIN_CONTENT_MARKERS)
+
+
+def _strip_boilerplate(soup: BeautifulSoup) -> None:
+    """Remove navigation sidebars and footer notice blocks inner-to-outer."""
+    for el in list(soup.select("script, style, noscript, nav, aside, footer, [role='navigation']")):
+        if el.parent is not None:
+            el.decompose()
+
+    # Remove standalone sidebar link/item leaves first so flat siblings in a shared wrapper
+    # do not cause the wrapper to look like a sidebar container.
+    for el in list(soup.find_all(["a", "li"])):
+        if el.parent is None:
+            continue
+        if _clean_fragment(el.get_text(" ", strip=True)) in _SIDEBAR_MARKERS:
+            el.decompose()
+
+    for selector in (".sidebar", "#sidebar", ".left-sidebar", ".sidenav", ".nav-menu", ".menu"):
+        for el in reversed(soup.select(selector)):
+            if el.parent is None:
+                continue
+            if not _contains_main_marker(el.get_text(" ", strip=True)):
+                el.decompose()
+
+    # Walk inner-to-outer so nested nav lists are removed without stripping outer result wrappers.
+    for el in reversed(soup.find_all(["ul", "ol", "div", "td", "section"])):
+        if el.parent is None:
+            continue
+        el_text = _clean_fragment(el.get_text(" ", strip=True))
+        if _contains_main_marker(el_text):
+            continue
+        if any(marker in el_text for marker in _SIDEBAR_MARKERS):
+            el.decompose()
+            continue
+        if any(el_text.startswith(marker) for marker in _NOTICE_CUTOFF_MARKERS):
+            el.decompose()
+
+
+def _has_non_ok_code(text: str) -> bool:
+    code_match = _STATUS_CODE_RE.search(text)
+    return code_match is not None and code_match.group(1).upper() != "OK00"
+
+
+def _extract_main_soup_and_text(html: str) -> tuple[BeautifulSoup, str]:
+    soup = BeautifulSoup(html, "html.parser")
+    _strip_boilerplate(soup)
+    text = _clean_fragment(soup.get_text(" ", strip=True))
+    for marker in _NOTICE_CUTOFF_MARKERS:
+        if marker in text:
+            text = text.split(marker, 1)[0].strip()
+    return soup, text
+
+
+def _find_result_table_header(rows: Sequence[Tag]) -> tuple[int, dict[str, int]]:
+    for idx, row in enumerate(rows):
+        header_cells = row.find_all(["th", "td"], recursive=False)
+        if not header_cells:
+            continue
+        candidate_map: dict[str, int] = {}
+        for col_idx, cell in enumerate(header_cells):
+            label = _clean_fragment(cell.get_text(" ", strip=True)).rstrip(":：")
+            field = _RESULT_HEADER_ALIASES.get(label)
+            if field is not None and field not in candidate_map:
+                candidate_map[field] = col_idx
+        has_subject = "doctor_name" in candidate_map or "department" in candidate_map
+        has_outcome = "status" in candidate_map or "queue_number" in candidate_map
+        if "visit_date" in candidate_map and has_subject and has_outcome:
+            return idx, candidate_map
+    return -1, {}
+
+
+def _extract_cancel_token(row: Tag) -> str:
+    token_el = row.select_one("[data-cancel-token]") or row.select_one('input[name="regKey"]')
+    cancel_token = ""
+    if token_el is not None:
+        cancel_token = str(
+            token_el.get("data-cancel-token") or token_el.get("value") or ""
+        ).strip()
+    if not cancel_token:
+        cancel_token = str(row.get("data-reg-key", "")).strip()
+    return cancel_token
+
+
+def _parse_header_mapped_rows(
+    rows: Sequence[Tag],
+    header_idx: int,
+    col_map: dict[str, int],
+) -> list[tuple[_LiveResultRecord, Tag]]:
+    parsed: list[tuple[_LiveResultRecord, Tag]] = []
+    for row in rows[header_idx + 1 :]:
+        cells = row.find_all("td", recursive=False)
+        if not cells:
+            continue
+
+        def _cell(
+            name: str,
+            row_cells: list[Tag] = cells,
+            mapping: dict[str, int] = col_map,
+        ) -> str:
+            col_pos = mapping.get(name)
+            if col_pos is None or col_pos >= len(row_cells):
+                return ""
+            return _clean_fragment(row_cells[col_pos].get_text(" ", strip=True))
+
+        status_text = _cell("status")
+        if "status" in col_map and ("取消" in status_text or "已掛號" not in status_text):
+            continue
+
+        visit_date_val = _extract_date_from_text(_cell("visit_date"))
+        session_val = _extract_session_from_text(_cell("session"), default=SessionPeriod.ANY)
+        dept_val = _cell("department") or None
+        doctor_val = _cell("doctor_name") or None
+        room_val = _cell("room_number") or None
+        queue_val = _cell("queue_number") or None
+
+        if visit_date_val is None and doctor_val is None and queue_val is None:
+            continue
+
+        parsed.append(
+            (
+                _LiveResultRecord(
+                    visit_date=visit_date_val,
+                    session=session_val,
+                    department=dept_val,
+                    doctor_name=doctor_val,
+                    room_number=room_val,
+                    queue_number=queue_val,
+                ),
+                row,
+            )
+        )
+    return parsed
+
+
+def _extract_live_result_records(soup: BeautifulSoup) -> list[_LiveResultRecord]:
+    """Extract active `已掛號` rows from VGHTPE queryResultReturn.do multi-column tables."""
+    records: list[_LiveResultRecord] = []
+    for table in soup.select("table"):
+        rows = [r for r in table.find_all("tr") if r.find_parent("table") is table]
+        header_idx, col_map = _find_result_table_header(rows)
+        if header_idx < 0:
+            continue
+        records.extend(rec for rec, _row in _parse_header_mapped_rows(rows, header_idx, col_map))
+    return records
+
+
+def _select_live_result_record(
+    records: Sequence[_LiveResultRecord],
+    target_visit_date: date | None,
+    target_doctor_name: str | None,
+    target_session: SessionPeriod | None,
+) -> _LiveResultRecord:
+    """Select the booked record matching target hints, or fall back to the latest row."""
+    if (
+        target_visit_date is not None
+        or target_doctor_name is not None
+        or target_session is not None
+    ):
+        matched: list[_LiveResultRecord] = []
+        for rec in records:
+            if target_visit_date is not None and rec.visit_date != target_visit_date:
+                continue
+            if target_doctor_name is not None and (
+                rec.doctor_name is None or not _doctor_matches(rec.doctor_name, target_doctor_name)
+            ):
+                continue
+            if (
+                target_session is not None
+                and target_session != SessionPeriod.ANY
+                and rec.session != target_session
+            ):
+                continue
+            matched.append(rec)
+        if matched:
+            if target_doctor_name is not None:
+                for rec in matched:
+                    if rec.doctor_name and rec.doctor_name.strip() == target_doctor_name.strip():
+                        return rec
+            return matched[-1]
+
+    _, best_rec = max(
+        enumerate(records),
+        key=lambda item: (item[1].visit_date or date.min, item[0]),
+    )
+    return best_rec
+
+
 def parse_booking_result(
     html: str,
     *,
     secrets: Iterable[str] = (),
+    target_visit_date: date | None = None,
+    target_doctor_name: str | None = None,
+    target_session: SessionPeriod | None = None,
 ) -> BookingResult:
-    """Parse regResultRuturn.do response page into structured BookingResult."""
-    soup = BeautifulSoup(html, "html.parser")
-    text = _clean_fragment(soup.get_text(" ", strip=True))
+    """Parse regResultRuturn.do or live queryResultReturn.do response into BookingResult."""
+    soup, text = _extract_main_soup_and_text(html)
     safe_detail = mask_sensitive_text(text, secrets)
 
+    has_ok00 = bool(_OK00_CODE_RE.search(text))
+    has_error_code = _has_non_ok_code(text)
     explicit_reason = _classify_failure_reason(text)
-    is_failure = explicit_reason != FailureReason.UNKNOWN_ERROR or any(
-        kw in text for kw in ("掛號失敗", "預約失敗", "無法掛號", "失敗", "錯誤")
-    )
-    is_success = not is_failure and any(
-        kw in text for kw in ("掛號成功", "您的掛號", "預約成功", "完成掛號")
-    )
+    has_explicit_failure = any(kw in text for kw in _BOOKING_FAILURE_KEYWORDS)
+    has_hard_failure = any(kw in text for kw in _BOOKING_HARD_FAILURE_KEYWORDS)
+    booked_records = _extract_live_result_records(soup)
+
+    if has_ok00 and not has_hard_failure:
+        is_success = True
+    else:
+        is_failure = (
+            has_error_code
+            or has_explicit_failure
+            or explicit_reason != FailureReason.UNKNOWN_ERROR
+        )
+        legacy_success = any(kw in text for kw in _BOOKING_SUCCESS_KEYWORDS)
+        is_success = not is_failure and (legacy_success or bool(booked_records))
 
     if is_success:
+        if booked_records:
+            chosen = _select_live_result_record(
+                booked_records,
+                target_visit_date=target_visit_date,
+                target_doctor_name=target_doctor_name,
+                target_session=target_session,
+            )
+            return BookingResult(
+                success=True,
+                queue_number=chosen.queue_number,
+                room_number=chosen.room_number,
+                visit_date=chosen.visit_date,
+                session=chosen.session if chosen.session != SessionPeriod.ANY else None,
+                doctor_name=chosen.doctor_name,
+                department=chosen.department,
+                failure_reason=None,
+                detail=safe_detail,
+            )
+
         fields = _extract_labeled_fields(soup)
         queue_num = fields.get("看診號碼") or fields.get("看診號")
         if queue_num is None:
@@ -446,7 +732,6 @@ def parse_booking_result(
             m_r = re.search(r"診間[：:\s]*([^\s，,。]+)", text)
             room_num = m_r.group(1) if m_r else None
 
-        visit_date_val: date | None = None
         raw_date = fields.get("看診日期") or fields.get("日期") or text
         visit_date_val = _extract_date_from_text(raw_date)
 
@@ -467,24 +752,41 @@ def parse_booking_result(
             detail=safe_detail,
         )
 
-    reason = _classify_failure_reason(text)
     return BookingResult(
         success=False,
-        failure_reason=reason,
+        failure_reason=explicit_reason,
         detail=safe_detail,
     )
 
 
 def parse_reservations(html: str) -> list[ReservationRecord]:
-    """Parse booked appointment rows from qryRes.do reservation listing HTML."""
-    soup = BeautifulSoup(html, "html.parser")
+    """Parse active reservation rows from qryRes.do or live queryResultReturn.do tables."""
+    soup, _text = _extract_main_soup_and_text(html)
     records: list[ReservationRecord] = []
 
     tables = soup.select("table.reservation-table") or soup.select("table")
     for table in tables:
-        tbody = table.find("tbody")
-        container = tbody if isinstance(tbody, Tag) else table
-        rows = container.find_all("tr", recursive=False)
+        if table.find("table") is not None:
+            continue
+        rows = [r for r in table.find_all("tr") if r.find_parent("table") is table]
+        header_idx, col_map = _find_result_table_header(rows)
+        if header_idx >= 0:
+            for rec, row in _parse_header_mapped_rows(rows, header_idx, col_map):
+                if rec.visit_date is None:
+                    continue
+                records.append(
+                    ReservationRecord(
+                        visit_date=rec.visit_date,
+                        session=rec.session,
+                        department=rec.department or "",
+                        doctor_name=rec.doctor_name or "",
+                        room_number=rec.room_number or "",
+                        queue_number=rec.queue_number or "",
+                        cancel_token=_extract_cancel_token(row),
+                    )
+                )
+            continue
+
         for row in rows:
             cells = row.find_all("td", recursive=False)
             if len(cells) < 5:
@@ -499,17 +801,6 @@ def parse_reservations(html: str) -> list[ReservationRecord]:
             room_number = texts[4]
             queue_number = texts[5] if len(texts) >= 6 else ""
 
-            token_el = row.select_one("[data-cancel-token]") or row.select_one(
-                'input[name="regKey"]'
-            )
-            cancel_token = ""
-            if token_el is not None:
-                cancel_token = str(
-                    token_el.get("data-cancel-token") or token_el.get("value") or ""
-                ).strip()
-            if not cancel_token:
-                cancel_token = str(row.get("data-reg-key", "")).strip()
-
             records.append(
                 ReservationRecord(
                     visit_date=visit_date_val,
@@ -518,7 +809,7 @@ def parse_reservations(html: str) -> list[ReservationRecord]:
                     doctor_name=doctor_name,
                     room_number=room_number,
                     queue_number=queue_number,
-                    cancel_token=cancel_token,
+                    cancel_token=_extract_cancel_token(row),
                 )
             )
     return records
@@ -529,8 +820,9 @@ def match_reservation(
     visit_date: date,
     doctor_name: str,
     session: SessionPeriod = SessionPeriod.ANY,
+    queue_number: str | None = None,
 ) -> ReservationRecord | None:
-    """Match an existing reservation record, prioritizing exact doctor name."""
+    """Match an existing reservation record, prioritizing exact doctor name and queue number."""
     candidates = [
         rec
         for rec in records
@@ -538,6 +830,9 @@ def match_reservation(
         and _doctor_matches(rec.doctor_name, doctor_name)
         and (session == SessionPeriod.ANY or rec.session == session)
     ]
+    target_queue = queue_number.strip() if queue_number else ""
+    if target_queue and any(rec.queue_number.strip() for rec in candidates):
+        candidates = [rec for rec in candidates if rec.queue_number.strip() == target_queue]
     if not candidates:
         return None
     for rec in candidates:
@@ -552,17 +847,16 @@ def parse_cancel_result(
     secrets: Iterable[str] = (),
 ) -> CancelResult:
     """Parse cancellation response HTML into CancelResult without leaking secrets."""
-    soup = BeautifulSoup(html, "html.parser")
-    text = _clean_fragment(soup.get_text(" ", strip=True))
+    _soup, text = _extract_main_soup_and_text(html)
     safe_detail = mask_sensitive_text(text, secrets)
 
     explicit_reason = _classify_failure_reason(text)
-    is_failure = explicit_reason != FailureReason.UNKNOWN_ERROR or any(
-        kw in text for kw in ("取消失敗", "失敗", "錯誤", "無法取消")
+    is_failure = (
+        _has_non_ok_code(text)
+        or explicit_reason != FailureReason.UNKNOWN_ERROR
+        or any(kw in text for kw in _CANCEL_FAILURE_KEYWORDS)
     )
-    is_success = not is_failure and any(
-        kw in text for kw in ("取消成功", "取消掛號成功", "已取消", "異動完成")
-    )
+    is_success = not is_failure and any(kw in text for kw in _CANCEL_SUCCESS_KEYWORDS)
     if is_success:
         return CancelResult(success=True, detail=safe_detail, failure_reason=None)
 

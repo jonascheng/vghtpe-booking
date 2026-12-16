@@ -9,6 +9,30 @@ from vghtpe_booking.models import SessionPeriod
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
+_APP_ENV_VARS = (
+    "VGHTPE_NATIONAL_ID",
+    "VGHTPE_BIRTH_DATE",
+    "VGHTPE_DEPARTMENT",
+    "VGHTPE_VISIT_DATE",
+    "VGHTPE_DOCTOR_NAME",
+    "VGHTPE_SESSION",
+    "VGHTPE_WEB_PASSWORD",
+    "VGHTPE_PREWARM_SECONDS",
+    "VGHTPE_BROWSER_CHANNEL",
+    "VGHTPE_BASE_URL",
+    "VGHTPE_OPEN_RETRY_ATTEMPTS",
+    "VGHTPE_OPEN_RETRY_INTERVAL",
+    "GEMINI_MODEL",
+    "GEMINI_API_KEY",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    for var in _APP_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
 
 def test_prompt_booking_request_retries_invalid_inputs_and_never_echoes_secrets() -> None:
     inputs = iter(
@@ -355,6 +379,65 @@ def test_main_wires_orchestrator_with_injected_client_factory(
     assert seen_configs[0].browser_channel is None
     assert seen_configs[0].headless is True
     assert list(tmp_path.iterdir()) == []
+
+
+def test_main_wires_shared_stop_event_and_restores_signal_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    captured_stop_events: list[object] = []
+
+    class _CapturingOrchestrator:
+        def __init__(self, **kwargs: object) -> None:
+            captured_stop_events.append(kwargs.get("stop_event"))
+            # Verify SIGINT/SIGTERM handlers installed while inside main()
+            assert signal.getsignal(signal.SIGINT) is not prev_sigint
+            assert signal.getsignal(signal.SIGTERM) is not prev_sigterm
+            # Simulate SIGTERM arriving during orchestrator run
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        def run(self, _req: object) -> object:
+            from vghtpe_booking.orchestrator import OrchestratorOutcome, OrchestratorStatus
+
+            ev = captured_stop_events[-1]
+            assert hasattr(ev, "is_set") and ev.is_set()
+            return OrchestratorOutcome(status=OrchestratorStatus.ABORTED, exit_code=130)
+
+    class _StubClient:
+        def prewarm(self) -> None:
+            return
+
+        def book(self, _req: object) -> object:
+            raise AssertionError("not called")
+
+        def cancel(self, _req: object, _res: object = None) -> object:
+            raise AssertionError("not called")
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr("vghtpe_booking.cli.BookingOrchestrator", _CapturingOrchestrator)
+
+    inputs = iter(["A123456789", "1990-05-20", "心臟內科", "2026-12-20", "王小明", "上午"])
+    rc = main(
+        argv=["--base-url", "http://127.0.0.1:8080/reg"],
+        input_fn=lambda _: next(inputs),
+        secret_input_fn=lambda _: "",
+        output_fn=lambda _: None,
+        clock=lambda: datetime(2026, 12, 8, 12, 0, 0, tzinfo=TAIPEI_TZ),
+        client_factory=lambda _c: _StubClient(),  # type: ignore[arg-type,return-value]
+    )
+
+    assert rc == 130
+    assert len(captured_stop_events) == 1
+    assert captured_stop_events[0] is not None
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
 
 
