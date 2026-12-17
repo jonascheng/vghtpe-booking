@@ -16,6 +16,7 @@ from vghtpe_booking.models import (
     BookingResult,
     CancelResult,
     FailureReason,
+    ResultRecord,
     SessionPeriod,
     ValidationError,
 )
@@ -48,6 +49,7 @@ _MAIN_CONTENT_MARKERS: tuple[str, ...] = (
 _RESULT_HEADER_ALIASES: dict[str, str] = {
     "日期": "visit_date",
     "看診日期": "visit_date",
+    "星期": "weekday",
     "科別": "department",
     "看診科別": "department",
     "時段": "session",
@@ -62,6 +64,9 @@ _RESULT_HEADER_ALIASES: dict[str, str] = {
     "看診序號": "queue_number",
     "看診號": "queue_number",
     "看診號碼": "queue_number",
+    "位置": "location",
+    "看診位置": "location",
+    "診間位置": "location",
     "狀態": "status",
     "掛號狀態": "status",
 }
@@ -471,16 +476,15 @@ def _extract_labeled_fields(soup: BeautifulSoup) -> dict[str, str]:
     return fields
 
 
-@dataclass(frozen=True)
-class _LiveResultRecord:
-    """Parsed row from live queryResultReturn.do booking history table."""
+def _mask_optional(value: str | None, secrets: Iterable[str]) -> str | None:
+    if value is None:
+        return None
+    return mask_sensitive_text(value, secrets)
 
-    visit_date: date | None
-    session: SessionPeriod
-    department: str | None
-    doctor_name: str | None
-    room_number: str | None
-    queue_number: str | None
+
+def _extract_status_code(text: str) -> str | None:
+    match = _STATUS_CODE_RE.search(text)
+    return match.group(1).strip() if match else None
 
 
 def _contains_main_marker(text: str) -> bool:
@@ -571,8 +575,11 @@ def _parse_header_mapped_rows(
     rows: Sequence[Tag],
     header_idx: int,
     col_map: dict[str, int],
-) -> list[tuple[_LiveResultRecord, Tag]]:
-    parsed: list[tuple[_LiveResultRecord, Tag]] = []
+    *,
+    secrets: Iterable[str] = (),
+) -> list[tuple[ResultRecord, Tag, bool]]:
+    parsed: list[tuple[ResultRecord, Tag, bool]] = []
+    secret_list = tuple(secrets)
     for row in rows[header_idx + 1 :]:
         cells = row.find_all("td", recursive=False)
         if not cells:
@@ -589,60 +596,80 @@ def _parse_header_mapped_rows(
             return _clean_fragment(row_cells[col_pos].get_text(" ", strip=True))
 
         status_text = _cell("status")
-        if "status" in col_map and ("取消" in status_text or "已掛號" not in status_text):
-            continue
+        is_active = "status" not in col_map or (
+            "取消" not in status_text and "已掛號" in status_text
+        )
 
         visit_date_val = _extract_date_from_text(_cell("visit_date"))
-        session_val = _extract_session_from_text(_cell("session"), default=SessionPeriod.ANY)
-        dept_val = _cell("department") or None
-        doctor_val = _cell("doctor_name") or None
-        room_val = _cell("room_number") or None
-        queue_val = _cell("queue_number") or None
+        session_parsed = _extract_session_from_text(_cell("session"), default=SessionPeriod.ANY)
+        session_val = session_parsed if session_parsed != SessionPeriod.ANY else None
+        weekday_val = _mask_optional(_cell("weekday") or None, secret_list)
+        dept_val = _mask_optional(_cell("department") or None, secret_list)
+        doctor_val = _mask_optional(_cell("doctor_name") or None, secret_list)
+        room_val = _mask_optional(_cell("room_number") or None, secret_list)
+        queue_val = _mask_optional(_cell("queue_number") or None, secret_list)
+        location_val = _mask_optional(_cell("location") or None, secret_list)
+        status_val = _mask_optional(status_text or None, secret_list)
 
         if visit_date_val is None and doctor_val is None and queue_val is None:
             continue
 
         parsed.append(
             (
-                _LiveResultRecord(
+                ResultRecord(
                     visit_date=visit_date_val,
-                    session=session_val,
+                    weekday=weekday_val,
                     department=dept_val,
-                    doctor_name=doctor_val,
+                    session=session_val,
                     room_number=room_val,
+                    doctor_name=doctor_val,
                     queue_number=queue_val,
+                    location=location_val,
+                    status=status_val,
                 ),
                 row,
+                is_active,
             )
         )
     return parsed
 
 
-def _extract_live_result_records(soup: BeautifulSoup) -> list[_LiveResultRecord]:
-    """Extract active `已掛號` rows from VGHTPE queryResultReturn.do multi-column tables."""
-    records: list[_LiveResultRecord] = []
+def _extract_live_result_rows(
+    soup: BeautifulSoup,
+    *,
+    secrets: Iterable[str] = (),
+) -> list[tuple[ResultRecord, Tag, bool]]:
+    """Extract all rows (active and cancelled) from VGHTPE queryResultReturn.do tables."""
+    rows_out: list[tuple[ResultRecord, Tag, bool]] = []
+    secret_list = tuple(secrets)
     for table in soup.select("table"):
         rows = [r for r in table.find_all("tr") if r.find_parent("table") is table]
         header_idx, col_map = _find_result_table_header(rows)
         if header_idx < 0:
             continue
-        records.extend(rec for rec, _row in _parse_header_mapped_rows(rows, header_idx, col_map))
-    return records
+        rows_out.extend(_parse_header_mapped_rows(rows, header_idx, col_map, secrets=secret_list))
+    return rows_out
 
 
 def _select_live_result_record(
-    records: Sequence[_LiveResultRecord],
+    records: Sequence[ResultRecord],
     target_visit_date: date | None,
     target_doctor_name: str | None,
     target_session: SessionPeriod | None,
-) -> _LiveResultRecord:
-    """Select the booked record matching target hints, or fall back to the latest row."""
-    if (
+    target_queue_number: str | None = None,
+    *,
+    require_hint_match: bool = False,
+) -> ResultRecord | None:
+    """Select the record matching target hints, or fall back to latest unless strict."""
+    target_queue = target_queue_number.strip() if target_queue_number else ""
+    has_hints = (
         target_visit_date is not None
         or target_doctor_name is not None
-        or target_session is not None
-    ):
-        matched: list[_LiveResultRecord] = []
+        or (target_session is not None and target_session != SessionPeriod.ANY)
+        or bool(target_queue)
+    )
+    if has_hints:
+        matched: list[ResultRecord] = []
         for rec in records:
             if target_visit_date is not None and rec.visit_date != target_visit_date:
                 continue
@@ -656,14 +683,22 @@ def _select_live_result_record(
                 and rec.session != target_session
             ):
                 continue
+            if target_queue and (rec.queue_number or "").strip() != target_queue:
+                continue
             matched.append(rec)
         if matched:
             if target_doctor_name is not None:
-                for rec in matched:
+                for rec in reversed(matched):
                     if rec.doctor_name and rec.doctor_name.strip() == target_doctor_name.strip():
                         return rec
             return matched[-1]
+        if require_hint_match:
+            return None
 
+    if require_hint_match:
+        return records[0] if len(records) == 1 else None
+    if not records:
+        return None
     _, best_rec = max(
         enumerate(records),
         key=lambda item: (item[1].visit_date or date.min, item[0]),
@@ -680,15 +715,19 @@ def parse_booking_result(
     target_session: SessionPeriod | None = None,
 ) -> BookingResult:
     """Parse regResultRuturn.do or live queryResultReturn.do response into BookingResult."""
+    secret_list = tuple(secrets)
     soup, text = _extract_main_soup_and_text(html)
-    safe_detail = mask_sensitive_text(text, secrets)
+    safe_detail = mask_sensitive_text(text, secret_list)
+    status_code = _mask_optional(_extract_status_code(text), secret_list)
 
     has_ok00 = bool(_OK00_CODE_RE.search(text))
     has_error_code = _has_non_ok_code(text)
     explicit_reason = _classify_failure_reason(text)
     has_explicit_failure = any(kw in text for kw in _BOOKING_FAILURE_KEYWORDS)
     has_hard_failure = any(kw in text for kw in _BOOKING_HARD_FAILURE_KEYWORDS)
-    booked_records = _extract_live_result_records(soup)
+    extracted_rows = _extract_live_result_rows(soup, secrets=secret_list)
+    all_records = tuple(rec for rec, _row, _active in extracted_rows)
+    booked_records = [rec for rec, _row, is_active in extracted_rows if is_active]
 
     if has_ok00 and not has_hard_failure:
         is_success = True
@@ -709,16 +748,20 @@ def parse_booking_result(
                 target_doctor_name=target_doctor_name,
                 target_session=target_session,
             )
+            assert chosen is not None
             return BookingResult(
                 success=True,
                 queue_number=chosen.queue_number,
                 room_number=chosen.room_number,
                 visit_date=chosen.visit_date,
-                session=chosen.session if chosen.session != SessionPeriod.ANY else None,
+                session=chosen.session,
                 doctor_name=chosen.doctor_name,
                 department=chosen.department,
                 failure_reason=None,
                 detail=safe_detail,
+                location=chosen.location,
+                status_code=status_code,
+                records=all_records,
             )
 
         fields = _extract_labeled_fields(soup)
@@ -739,23 +782,29 @@ def parse_booking_result(
         session_val = _extract_session_from_text(session_raw, default=SessionPeriod.ANY)
         doctor_val = fields.get("看診醫師") or fields.get("醫師")
         dept_val = fields.get("科別")
+        location_val = fields.get("位置") or fields.get("看診位置") or fields.get("診間位置")
 
         return BookingResult(
             success=True,
-            queue_number=queue_num,
-            room_number=room_num,
+            queue_number=_mask_optional(queue_num, secret_list),
+            room_number=_mask_optional(room_num, secret_list),
             visit_date=visit_date_val,
             session=session_val if session_val != SessionPeriod.ANY else None,
-            doctor_name=doctor_val,
-            department=dept_val,
+            doctor_name=_mask_optional(doctor_val, secret_list),
+            department=_mask_optional(dept_val, secret_list),
             failure_reason=None,
             detail=safe_detail,
+            location=_mask_optional(location_val, secret_list),
+            status_code=status_code,
+            records=all_records,
         )
 
     return BookingResult(
         success=False,
         failure_reason=explicit_reason,
         detail=safe_detail,
+        status_code=status_code,
+        records=all_records,
     )
 
 
@@ -771,13 +820,13 @@ def parse_reservations(html: str) -> list[ReservationRecord]:
         rows = [r for r in table.find_all("tr") if r.find_parent("table") is table]
         header_idx, col_map = _find_result_table_header(rows)
         if header_idx >= 0:
-            for rec, row in _parse_header_mapped_rows(rows, header_idx, col_map):
-                if rec.visit_date is None:
+            for rec, row, is_active in _parse_header_mapped_rows(rows, header_idx, col_map):
+                if not is_active or rec.visit_date is None:
                     continue
                 records.append(
                     ReservationRecord(
                         visit_date=rec.visit_date,
-                        session=rec.session,
+                        session=rec.session if rec.session is not None else SessionPeriod.ANY,
                         department=rec.department or "",
                         doctor_name=rec.doctor_name or "",
                         room_number=rec.room_number or "",
@@ -845,10 +894,18 @@ def parse_cancel_result(
     html: str,
     *,
     secrets: Iterable[str] = (),
+    target_visit_date: date | None = None,
+    target_doctor_name: str | None = None,
+    target_session: SessionPeriod | None = None,
+    target_queue_number: str | None = None,
 ) -> CancelResult:
     """Parse cancellation response HTML into CancelResult without leaking secrets."""
-    _soup, text = _extract_main_soup_and_text(html)
-    safe_detail = mask_sensitive_text(text, secrets)
+    secret_list = tuple(secrets)
+    soup, text = _extract_main_soup_and_text(html)
+    safe_detail = mask_sensitive_text(text, secret_list)
+    status_code = _mask_optional(_extract_status_code(text), secret_list)
+    extracted_rows = _extract_live_result_rows(soup, secrets=secret_list)
+    all_records = tuple(rec for rec, _row, _active in extracted_rows)
 
     explicit_reason = _classify_failure_reason(text)
     is_failure = (
@@ -858,10 +915,44 @@ def parse_cancel_result(
     )
     is_success = not is_failure and any(kw in text for kw in _CANCEL_SUCCESS_KEYWORDS)
     if is_success:
-        return CancelResult(success=True, detail=safe_detail, failure_reason=None)
+        cancelled_records = [
+            rec for rec in all_records if rec.status is not None and "取消" in rec.status
+        ]
+        chosen = _select_live_result_record(
+            cancelled_records,
+            target_visit_date=target_visit_date,
+            target_doctor_name=target_doctor_name,
+            target_session=target_session,
+            target_queue_number=target_queue_number,
+            require_hint_match=True,
+        )
+        if chosen is not None:
+            return CancelResult(
+                success=True,
+                detail=safe_detail,
+                failure_reason=None,
+                visit_date=chosen.visit_date,
+                session=chosen.session,
+                department=chosen.department,
+                doctor_name=chosen.doctor_name,
+                room_number=chosen.room_number,
+                queue_number=chosen.queue_number,
+                location=chosen.location,
+                status_code=status_code,
+                records=all_records,
+            )
+        return CancelResult(
+            success=True,
+            detail=safe_detail,
+            failure_reason=None,
+            status_code=status_code,
+            records=all_records,
+        )
 
     return CancelResult(
         success=False,
         detail=safe_detail,
         failure_reason=explicit_reason,
+        status_code=status_code,
+        records=all_records,
     )
