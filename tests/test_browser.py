@@ -1206,3 +1206,104 @@ def test_find_cancel_locator_ignores_sidebar_cancel_link_when_single_row_has_no_
     assert visited_urls == [cfg.qry_res_url()]
     assert res.success is False
     assert "查無符合" in res.detail
+
+
+def test_fake_page_cancel_passes_target_hints_and_populates_cancel_result() -> None:
+    before_cancel_html = """
+    <html><body>
+      <div>代碼：OK00</div>
+      <h3>掛號紀錄查詢結果</h3>
+      <table class="record-table">
+        <tr>
+          <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+          <th>診間</th><th>醫師</th><th>序號</th><th>位置</th><th>狀態</th><th>取消/再次掛號</th>
+        </tr>
+        <tr>
+          <td>2026-12-15</td><td>二</td><td>一般內科</td><td>上午</td>
+          <td>105</td><td>周醫師</td><td>040</td><td>第一門診</td>
+          <td>已掛號</td><td><button type="button">取消掛號</button></td>
+        </tr>
+        <tr>
+          <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>陳醫師</td><td>089</td><td>第二門診</td>
+          <td>已取消</td><td><button type="button">再次掛號</button></td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    after_cancel_html = """
+    <html><body>
+      <div>病歷號： 姓名：</div>
+      <div>代碼：OK00</div>
+      <p>取消掛號成功。</p>
+      <h3>掛號紀錄查詢結果</h3>
+      <table class="record-table">
+        <tr>
+          <th>日期</th><th>星期</th><th>科別</th><th>時段</th>
+          <th>診間</th><th>醫師</th><th>序號</th><th>位置</th><th>狀態</th><th>取消/再次掛號</th>
+        </tr>
+        <tr>
+          <td>2026-12-15</td><td>二</td><td>一般內科</td><td>上午</td>
+          <td>105</td><td>周醫師</td><td>040</td><td>第一門診</td>
+          <td>已取消</td><td><button type="button">再次掛號</button></td>
+        </tr>
+        <tr>
+          <td>2027-01-04</td><td>一</td><td>心臟內科</td><td>下午</td>
+          <td>208</td><td>陳醫師</td><td>089</td><td>第二門診</td>
+          <td>已取消</td><td><button type="button">再次掛號</button></td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    cfg = VghtpeConfig(
+        base_url="http://127.0.0.1:9999/reg",
+        headless=True,
+        allow_live_hospital=False,
+    )
+    page = _FakePage({})
+    page.set_page_state(
+        f"{cfg.normalized_base_url}/queryResultReturn.do",
+        "結果",
+        before_cancel_html,
+    )
+    page.on_click = lambda _target: page.set_page_state(
+        f"{cfg.normalized_base_url}/queryResultReturn.do",
+        "取消結果",
+        after_cancel_html,
+    )
+
+    req = _make_request(
+        visit_date=date(2026, 12, 15),
+        doctor_name="周醫師",
+        session=SessionPeriod.MORNING,
+    )
+    booking_res = BookingResult(
+        success=True,
+        queue_number="040",
+        room_number="105",
+        visit_date=date(2026, 12, 15),
+        session=SessionPeriod.MORNING,
+        doctor_name="周醫師",
+        department="一般內科",
+        location="第一門診",
+    )
+    with (
+        req,
+        PlaywrightHitlBookingClient(
+            config=cfg,
+            sleep_fn=lambda _: None,
+            browser_launcher=lambda _c: (lambda: None, page),
+        ) as client,
+    ):
+        cancel_res = client.cancel(req, booking_res)
+
+    assert cancel_res.success is True
+    assert cancel_res.status_code == "OK00"
+    assert cancel_res.visit_date == date(2026, 12, 15)
+    assert cancel_res.session == SessionPeriod.MORNING
+    assert cancel_res.department == "一般內科"
+    assert cancel_res.doctor_name == "周醫師"
+    assert cancel_res.room_number == "105"
+    assert cancel_res.queue_number == "040"
+    assert cancel_res.location == "第一門診"
+    assert len(cancel_res.records) == 2

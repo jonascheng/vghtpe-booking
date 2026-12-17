@@ -8,6 +8,7 @@ from vghtpe_booking.models import (
     CancelResult,
     FailureReason,
     PatientCredentials,
+    ResultRecord,
     SessionPeriod,
     ValidationError,
 )
@@ -88,6 +89,67 @@ def test_booking_and_cancel_result_models() -> None:
 
     cancel_ok = CancelResult(success=True, detail="已取消掛號")
     assert cancel_ok.success
+    assert cancel_ok.records == ()
+    assert cancel_ok.status_code is None
+    assert ok.location is None
+    assert ok.status_code is None
+    assert ok.records == ()
+
+
+def test_result_record_and_extended_booking_cancel_results() -> None:
+    rec = ResultRecord(
+        visit_date=date(2027, 1, 4),
+        weekday="一",
+        department="心臟內科",
+        session=SessionPeriod.AFTERNOON,
+        room_number="208",
+        doctor_name="陳醫師",
+        queue_number="088",
+        location="第一門診",
+        status="已掛號",
+    )
+    assert rec.weekday == "一"
+    assert rec.location == "第一門診"
+    assert rec.status == "已掛號"
+
+    booked = BookingResult(
+        success=True,
+        queue_number="088",
+        room_number="208",
+        visit_date=date(2027, 1, 4),
+        session=SessionPeriod.AFTERNOON,
+        doctor_name="陳醫師",
+        department="心臟內科",
+        location="第一門診",
+        status_code="OK00",
+        records=(rec,),
+    )
+    assert booked.location == "第一門診"
+    assert booked.status_code == "OK00"
+    assert booked.records == (rec,)
+
+    cancelled = CancelResult(
+        success=True,
+        visit_date=date(2027, 1, 4),
+        session=SessionPeriod.AFTERNOON,
+        department="心臟內科",
+        doctor_name="陳醫師",
+        room_number="208",
+        queue_number="088",
+        location="第一門診",
+        status_code="OK00",
+        records=(rec,),
+        detail="取消成功",
+    )
+    assert cancelled.visit_date == date(2027, 1, 4)
+    assert cancelled.session == SessionPeriod.AFTERNOON
+    assert cancelled.department == "心臟內科"
+    assert cancelled.doctor_name == "陳醫師"
+    assert cancelled.room_number == "208"
+    assert cancelled.queue_number == "088"
+    assert cancelled.location == "第一門診"
+    assert cancelled.status_code == "OK00"
+    assert cancelled.records == (rec,)
 
 
 def test_birth_date_sensitive_representations_cover_2digit_roc_and_unpadded_variants() -> None:

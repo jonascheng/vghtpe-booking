@@ -230,6 +230,21 @@ class BookingRequest:
 
 
 @dataclass(frozen=True)
+class ResultRecord:
+    """Single parsed row from a VGHTPE booking or cancellation result table."""
+
+    visit_date: date | None = None
+    weekday: str | None = None
+    department: str | None = None
+    session: SessionPeriod | None = None
+    room_number: str | None = None
+    doctor_name: str | None = None
+    queue_number: str | None = None
+    location: str | None = None
+    status: str | None = None
+
+
+@dataclass(frozen=True)
 class BookingResult:
     """Structured result of an outpatient booking attempt."""
 
@@ -242,6 +257,9 @@ class BookingResult:
     department: str | None = None
     failure_reason: FailureReason | None = None
     detail: str = ""
+    location: str | None = None
+    status_code: str | None = None
+    records: tuple[ResultRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -251,3 +269,12 @@ class CancelResult:
     success: bool
     detail: str = ""
     failure_reason: FailureReason | None = None
+    visit_date: date | None = None
+    session: SessionPeriod | None = None
+    department: str | None = None
+    doctor_name: str | None = None
+    room_number: str | None = None
+    queue_number: str | None = None
+    location: str | None = None
+    status_code: str | None = None
+    records: tuple[ResultRecord, ...] = ()

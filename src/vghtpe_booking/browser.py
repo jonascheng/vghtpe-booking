@@ -28,6 +28,7 @@ from vghtpe_booking.models import (
     BookingResult,
     CancelResult,
     FailureReason,
+    SessionPeriod,
 )
 from vghtpe_booking.parser import (
     ClinicSlotStatus,
@@ -590,6 +591,11 @@ class PlaywrightHitlBookingClient:
         page: Any,
         cancel_loc: Any,
         secrets: list[str],
+        *,
+        target_visit_date: date | None = None,
+        target_doctor_name: str | None = None,
+        target_session: SessionPeriod | None = None,
+        target_queue_number: str | None = None,
     ) -> CancelResult:
         def _accept_dialog(dialog: Any) -> None:
             dialog.accept()
@@ -605,7 +611,37 @@ class PlaywrightHitlBookingClient:
                 with contextlib.suppress(Exception):
                     page.remove_listener("dialog", _accept_dialog)
 
-        return parse_cancel_result(self._read_page_content(page), secrets=secrets)
+        return parse_cancel_result(
+            self._read_page_content(page),
+            secrets=secrets,
+            target_visit_date=target_visit_date,
+            target_doctor_name=target_doctor_name,
+            target_session=target_session,
+            target_queue_number=target_queue_number,
+        )
+
+    def _click_matched_cancel_and_parse(
+        self,
+        page: Any,
+        cancel_loc: Any,
+        matched: ReservationRecord,
+        secrets: list[str],
+        *,
+        fallback_doctor: str,
+        fallback_session: SessionPeriod,
+        fallback_queue: str | None,
+    ) -> CancelResult:
+        return self._click_cancel_and_parse(
+            page,
+            cancel_loc,
+            secrets,
+            target_visit_date=matched.visit_date,
+            target_doctor_name=matched.doctor_name or fallback_doctor,
+            target_session=(
+                matched.session if matched.session != SessionPeriod.ANY else fallback_session
+            ),
+            target_queue_number=matched.queue_number or fallback_queue,
+        )
 
     def prewarm(self) -> None:
         """Open home.do and pause for manual Cloudflare completion if challenged."""
@@ -761,7 +797,15 @@ class PlaywrightHitlBookingClient:
                         page, in_place_matched, len(in_place_reservations)
                     )
                     if in_place_loc is not None:
-                        return self._click_cancel_and_parse(page, in_place_loc, secrets)
+                        return self._click_matched_cancel_and_parse(
+                            page,
+                            in_place_loc,
+                            in_place_matched,
+                            secrets,
+                            fallback_doctor=target_doctor,
+                            fallback_session=target_session,
+                            fallback_queue=target_queue,
+                        )
 
             self._goto(self._config.qry_res_url())
             self._wait_through_cloudflare("qry_res", page)
@@ -810,7 +854,15 @@ class PlaywrightHitlBookingClient:
                     detail="無法精準定位目標預約之取消按鈕，已中止操作以避免誤刪。",
                 )
 
-            return self._click_cancel_and_parse(page, cancel_loc, secrets)
+            return self._click_matched_cancel_and_parse(
+                page,
+                cancel_loc,
+                matched,
+                secrets,
+                fallback_doctor=target_doctor,
+                fallback_session=target_session,
+                fallback_queue=target_queue,
+            )
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 return CancelResult(
